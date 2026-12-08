@@ -1,4 +1,7 @@
 # ESPHome Integration: Stiebel Eltron WPF 7 (WPM i CAN) + Wilo Stratos PICO (BT Smart Connect)
+<!-- ressl-badges -->
+![C](https://img.shields.io/badge/C-A8B9CC)
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
 
 Complete open-source **ESPHome + Home Assistant** integration running on a single **ESP32-S3** board that bridges both:
 
