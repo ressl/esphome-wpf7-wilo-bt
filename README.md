@@ -139,3 +139,11 @@ python3 -m unittest discover -s tests -v
 - Wilo-Smart Connect BT ESPHome component (`wilo_bt`), protocol documentation, WPF 7 / WPM i extensions, and Home Assistant packages/dashboard by **Robert Ressl**.
 
 Licensed under the **GNU Lesser General Public License v3.0 (LGPL-3.0)** — see [LICENSE](LICENSE).
+
+---
+
+<!-- ressl-footer -->
+**Robert Ressl** · [ressl.ch](https://ressl.ch) · [@ressl](https://github.com/ressl)
+
+If this project is useful to you, consider supporting development: [Buy Me a Coffee](https://buymeacoffee.com/ressl).
+
