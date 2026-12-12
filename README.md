@@ -1,7 +1,6 @@
 # ESPHome Integration: Stiebel Eltron WPF 7 (WPM i CAN) + Wilo Stratos PICO (BT Smart Connect)
 <!-- ressl-badges -->
 ![C](https://img.shields.io/badge/C-A8B9CC)
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
 
 ![Illustration of the indoor heat pump, circulation pump, ESP32-S3 board and Home Assistant dashboard](docs/images/heating-system.webp)
 
@@ -24,7 +23,7 @@ ESPHome combines the heat pump’s supply and return temperatures with the Wilo�
 - Can also be used **standalone** without a heat pump — see [esphome/examples/wilo_stratos_pico_standalone.yaml](esphome/examples/wilo_stratos_pico_standalone.yaml).
 
 ### 2. Stiebel Eltron WPF 7 / WPM i CAN Bridge (`esphome/`)
-- Based on `ha-stiebel-control` (LGPL-3.0) and upgraded to **ESP-IDF** with ComfortSoft-verified WPM i register decoding ([docs/wpf7/WPM_I_REGISTERS.md](docs/wpf7/WPM_I_REGISTERS.md)):
+- Based on [ha-stiebel-control](https://github.com/bullitt186/ha-stiebel-control) (LGPL-3.0) and upgraded to **ESP-IDF** with ComfortSoft-verified WPM i register decoding ([docs/wpf7/WPM_I_REGISTERS.md](docs/wpf7/WPM_I_REGISTERS.md)):
   - **`0x0a20` (`SAMMEL_RELAISSTATUS`) Relay Bitmask:** Native binary sensors for Compressor (`0x000C`, Bits 2 & 3), Brine Pump (`0x0100`, Bit 8, polled every 10 seconds), Buffer Pump (`0x0040`), Heating Circuit Pump (`0x0020`), Backup Heater DHC1 (`0x0001`), and DHC2 (`0x0002`), plus human-readable status text.
   - **`0x0268` (`MASCHINENDRUCK`) R410A Refrigeration Diagnostics:** High-pressure gauge sensor (`bar`), NIST-fitted R410A condensing temperature (`°C`, max error `0.015 °C`), condenser approach (`T_kond − T_VL`), and hot-gas superheat (`T_HG − T_kond`).
   - **Runtime & Heating Parameters:** Compressor runtime (`0x01c4`), DHC1/DHC2 runtimes (`0x0259`/`0x025a`), remaining anti-short-cycle standstill timer (`0x01cc`), heating curve slope (`0x010e`), flow setpoint (`0x0004`), summer mode flag (`0xfdb4`, `et_little_bool`), and WPM i error decoder (`0x0001`).
