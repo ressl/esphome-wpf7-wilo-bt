@@ -2,7 +2,7 @@
 #                                             #
 #   HA Configuration für Heizungs-Tracking    #
 #   WPF 7 + Wilo Stratos PICO + Shelly 3EM    #
-#   Aktualisiert: 2026-11-24 (v2.9.0-wpf7.1)  #
+#   Aktualisiert: 2026-12-12 (v2.9.3-wpf7.1)  #
 #                                             #
 ###############################################
 
@@ -42,7 +42,7 @@ utility_meter:
     name: "Heizung Wärme Jahr"
     cycle: yearly
 
-  # Wilo Stratos PICO Hilfsenergie (direkt aus Pumpen-Energiezähler 0x0528)
+  # Wilo Stratos PICO Hilfsenergie (direkt aus Pumpen-Energiezähler 0x0A23)
   wilo_strom_tag:
     source: sensor.utility_room_stiebel_eltron_wpf_7_wilo_elektrische_energie
     name: "Wilo Strom Tag"
@@ -57,6 +57,26 @@ utility_meter:
 # COMPRESSOR STATUS & ARBEITSZAHLEN (AZ / JAZ)
 # =============================================
 template:
+  # A retained numeric state must not outlive the meter. Re-evaluate even
+  # when power is constant and no state_changed event is emitted.
+  - triggers:
+      - trigger: state
+        entity_id: sensor.shelly_power_meter_heating_pump_total_active_power
+      - trigger: time_pattern
+        seconds: "/10"
+      - trigger: homeassistant
+        event: start
+    sensor:
+      - name: "WPF7 Shelly Leistung"
+        unique_id: wpf7_shelly_leistung
+        unit_of_measurement: "W"
+        device_class: power
+        state_class: measurement
+        state: >-
+          {% set meter = expand('sensor.shelly_power_meter_heating_pump_total_active_power') | first | default(none) %}
+          {{ meter.state | float if meter is not none and is_number(meter.state)
+             and 0 <= (now() - meter.last_reported).total_seconds() < 90 else none }}
+
   - binary_sensor:
       # Verdichter läuft: primär nativer WPM-i-Relaisstatus (0x0a20 Bits 2&3),
       # Fallback auf Shelly >200W falls CAN-Relais noch nicht verfügbar
@@ -64,14 +84,210 @@ template:
         unique_id: heizung_verdichter_laeuft
         device_class: running
         icon: mdi:pump
-        state: >
+        availability: >-
           {% set rel = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais') %}
-          {% set p = states('sensor.shelly_power_meter_heating_pump_total_active_power') | float(0) %}
-          {% if rel in ['on', 'off'] %}
-            {{ rel == 'on' or p > 350 }}
+          {{ (is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell', 'on')
+              and rel in ['on', 'off'])
+             or is_number(states('sensor.wpf7_shelly_leistung')) }}
+        state: >-
+          {% set rel = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais') %}
+          {% set p = states('sensor.wpf7_shelly_leistung') | float(none) %}
+          {% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell', 'on')
+                and rel in ['on', 'off'] %}
+            {% set dhc_off = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1', 'off')
+                             and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_2_dhc2', 'off') %}
+            {{ rel == 'on' or (dhc_off and p is number and p > 350) }}
           {% else %}
-            {{ p > 200 }}
+            {{ p is number and p > 200 }}
           {% endif %}
+
+  # HA's hourly changes survive the recorder's raw history retention.
+  # Take complete local dates only, including 23/25-hour days. The previous
+  # hour establishes a baseline and excludes the first partial metering day.
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: event
+        event_type: event_template_reloaded
+      - trigger: time_pattern
+        minutes: "/5"
+        seconds: 15
+    conditions:
+      - condition: template
+        value_template: >-
+          {{ trigger.platform != 'time_pattern'
+             or state_attr('sensor.wpf7_bilanz', 'stand') != (now().date() | string)
+             or (now().hour in [0, 1, 12] and now().minute == 15) }}
+    actions:
+      - action: recorder.get_statistics
+        data:
+          statistic_ids:
+            - sensor.heizung_strom_jahr
+            - sensor.heizung_warme_jahr
+          start_time: "{{ (today_at() - timedelta(days=30, hours=1)).isoformat() }}"
+          end_time: "{{ today_at().isoformat() }}"
+          period: hour
+          types: [change]
+          units:
+            energy: kWh
+        response_variable: bilanz
+      - variables:
+          tage: >-
+            {% set strom = bilanz.statistics.get('sensor.heizung_strom_jahr', []) %}
+            {% set waerme = bilanz.statistics.get('sensor.heizung_warme_jahr', []) %}
+            {% set e = dict(zip(strom | map(attribute='start') | map('as_timestamp') | map('int'),
+                                strom | map(attribute='change', default=none))) %}
+            {% set q = dict(zip(waerme | map(attribute='start') | map('as_timestamp') | map('int'),
+                                waerme | map(attribute='change', default=none))) %}
+            {% set ns = namespace(rows=[]) %}
+            {% set midnight = today_at() %}
+            {% for n in range(1, 31) %}
+              {% set day = midnight - timedelta(days=n) %}
+              {% set start = as_timestamp(day) | int %}
+              {% set end = as_timestamp(day + timedelta(days=1)) | int %}
+              {% if not is_number(e.get(start - 3600)) or not is_number(q.get(start - 3600)) %}
+                {% break %}
+              {% endif %}
+              {% set d = namespace(e=0, q=0, complete=true) %}
+              {% for t in range(start, end, 3600) %}
+                {% if not is_number(e.get(t)) or not is_number(q.get(t)) or e[t] < 0 or q[t] < 0 %}
+                  {% set d.complete = false %}
+                  {% break %}
+                {% endif %}
+                {% set d.e = d.e + e[t] %}
+                {% set d.q = d.q + q[t] %}
+              {% endfor %}
+              {% if not d.complete %}
+                {% break %}
+              {% endif %}
+              {% set ns.rows = [dict(datum=day.date() | string, zeit=start * 1000,
+                    strom=d.e | round(6), waerme=d.q | round(6),
+                    az=(d.q / d.e) | round(2) if d.e >= 0.2 else none)] + ns.rows %}
+            {% endfor %}
+            {{ ns.rows }}
+    sensor:
+      - name: "WPF7 Bilanz"
+        unique_id: wpf7_bilanz
+        icon: mdi:calendar-range
+        state: >-
+          {% set e = tage | sum(attribute='strom') %}
+          {{ ((tage | sum(attribute='waerme')) / e) | round(2) if e >= 0.2 else none }}
+        attributes:
+          stand: "{{ now().date() | string }}"
+          tage: "{{ tage }}"
+          anzahl: "{{ tage | count }}"
+          von: "{{ tage[0].datum if tage else none }}"
+          bis: "{{ tage[-1].datum if tage else none }}"
+      - name: "WPF7 AZ 7 Tage"
+        unique_id: wpf7_az_7_tage
+        icon: mdi:calendar-week
+        state: >-
+          {% set e = tage[-7:] | sum(attribute='strom') %}
+          {{ ((tage[-7:] | sum(attribute='waerme')) / e) | round(2)
+             if tage | count >= 7 and e >= 0.2 else none }}
+      - name: "WPF7 AZ 30 Tage"
+        unique_id: wpf7_az_30_tage
+        icon: mdi:calendar-month
+        state: >-
+          {% set e = tage | sum(attribute='strom') %}
+          {{ ((tage | sum(attribute='waerme')) / e) | round(2)
+             if tage | count == 30 and e >= 0.2 else none }}
+
+  # Last contiguous run of complete 5-minute intervals with positive
+  # thermal power throughout. Exclude ramp-up, idle and missing flow.
+  # This is for display only. The guard still uses real-time measurements.
+  - triggers:
+      - trigger: homeassistant
+        event: start
+      - trigger: event
+        event_type: event_template_reloaded
+      - trigger: state
+        entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais
+        from: "on"
+        to: "off"
+        for: "00:01:00"
+      - trigger: time_pattern
+        minutes: "/15"
+        seconds: 25
+    actions:
+      - action: recorder.get_statistics
+        data:
+          statistic_ids:
+            - sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom
+            - sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live
+          start_time: "{{ (now() - timedelta(hours=12)).isoformat() }}"
+          end_time: "{{ now().isoformat() }}"
+          period: 5minute
+          types: [mean, min]
+        response_variable: hydraulik
+      - variables:
+          lastblock: >-
+            {% set flow = hydraulik.statistics.get('sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom', []) %}
+            {% set heat = hydraulik.statistics.get('sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live', []) %}
+            {% set f = dict(zip(flow | map(attribute='start') | map('as_timestamp') | map('int'),
+                                flow | map(attribute='mean', default=none))) %}
+            {% set ns = namespace(n=0, total=0, end=0) %}
+            {% for row in heat | sort(attribute='start', reverse=true) %}
+              {% set ts = as_timestamp(row.start) | int %}
+              {% if ns.n and ts != ns.end - (ns.n + 1) * 300 %}
+                {% break %}
+              {% endif %}
+              {% if as_timestamp(row.end) <= as_timestamp(now()) and is_number(row.min) and row.min > 0 %}
+                {% if not is_number(f.get(ts)) or f[ts] < 0 %}
+                  {% break %}
+                {% endif %}
+                {% if not ns.n %}
+                  {% set ns.end = ts + 300 %}
+                {% endif %}
+                {% set ns.total = ns.total + f[ts] %}
+                {% set ns.n = ns.n + 1 %}
+              {% elif ns.n %}
+                {% break %}
+              {% endif %}
+            {% endfor %}
+            {{ dict(ende=ns.end, minuten=ns.n * 5, wert=(ns.total / ns.n) | round(3) if ns.n else none) }}
+    sensor:
+      - name: "WPF7 Durchfluss zuletzt"
+        unique_id: wpf7_durchfluss_zuletzt
+        icon: mdi:waves-arrow-right
+        unit_of_measurement: "m³/h"
+        state: "{{ lastblock.wert }}"
+        attributes:
+          ende: "{{ lastblock.ende if lastblock.minuten else none }}"
+          minuten: "{{ lastblock.minuten }}"
+
+  - sensor:
+      - name: "WPF7 Durchflussreserve"
+        unique_id: wpf7_durchflussreserve
+        icon: mdi:delta
+        unit_of_measurement: "m³/h"
+        state: >-
+          {% set flow = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom') | float(none) %}
+          {% set demand = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_quellenpumpe', 'on')
+                          or is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais', 'on')
+                          or is_state('binary_sensor.heizung_verdichter_lauft', 'on') %}
+          {{ (flow - 0.75) | round(3) if demand and flow is number and flow >= 0
+             and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell', 'on')
+             and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_authentifiziert', 'on')
+             and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_verbunden', 'on') else none }}
+
+  # In automatic room control the controller requests equal day and night
+  # temperatures. Independent manual values and SG overrides are intentional.
+  - binary_sensor:
+      - name: "WPF7 Sollwertabweichung"
+        unique_id: wpf7_sollwertabweichung
+        device_class: problem
+        delay_on: "00:00:20"
+        state: >-
+          {% set day = states('number.stiebel_eltron_wpf_7_raum_solltemperatur_tag') | float(none) %}
+          {% set night = states('number.stiebel_eltron_wpf_7_raum_solltemperatur_nacht') | float(none) %}
+          {{ is_state('input_boolean.wpf7_raumfuehrung', 'on')
+             and is_state('select.stiebel_eltron_wpf_7_betriebsmodus_auswahl', 'Automatik')
+             and is_state('select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand', '2 - Normal')
+             and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_sg_ready_eingriff_aktiv', 'off')
+             and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_reglerdaten_aktuell', 'on')
+             and is_state('sensor.utility_room_stiebel_eltron_wpf_7_can_state', 'Läuft')
+             and day is number and night is number and (day - night) | abs > 0.05 }}
 
   - sensor:
       - name: "Heizung Tages-AZ"
@@ -79,7 +295,11 @@ template:
         state_class: measurement
         icon: mdi:gauge
         availability: >
-          {{ is_number(states('sensor.heizung_warme_tag'))
+          {% set start = as_timestamp(today_at()) %}
+          {% set heat = as_timestamp(state_attr('sensor.heizung_warme_tag', 'last_reset'), 0) %}
+          {% set power = as_timestamp(state_attr('sensor.heizung_strom_tag', 'last_reset'), 0) %}
+          {{ start <= heat < start + 60 and start <= power < start + 60
+             and is_number(states('sensor.heizung_warme_tag'))
              and is_number(states('sensor.heizung_strom_tag'))
              and (states('sensor.heizung_strom_tag') | float(0)) >= 0.2 }}
         state: >
@@ -92,7 +312,11 @@ template:
         state_class: measurement
         icon: mdi:gauge
         availability: >
-          {{ is_number(states('sensor.heizung_warme_monat'))
+          {% set start = as_timestamp(today_at().replace(day=1)) %}
+          {% set heat = as_timestamp(state_attr('sensor.heizung_warme_monat', 'last_reset'), 0) %}
+          {% set power = as_timestamp(state_attr('sensor.heizung_strom_monat', 'last_reset'), 0) %}
+          {{ start <= heat < start + 60 and start <= power < start + 60
+             and is_number(states('sensor.heizung_warme_monat'))
              and is_number(states('sensor.heizung_strom_monat'))
              and (states('sensor.heizung_strom_monat') | float(0)) >= 1.0 }}
         state: >
@@ -105,7 +329,11 @@ template:
         state_class: measurement
         icon: mdi:gauge
         availability: >
-          {{ is_number(states('sensor.heizung_warme_jahr'))
+          {% set start = as_timestamp(today_at().replace(month=1, day=1)) %}
+          {% set heat = as_timestamp(state_attr('sensor.heizung_warme_jahr', 'last_reset'), 0) %}
+          {% set power = as_timestamp(state_attr('sensor.heizung_strom_jahr', 'last_reset'), 0) %}
+          {{ start <= heat < start + 60 and start <= power < start + 60
+             and is_number(states('sensor.heizung_warme_jahr'))
              and is_number(states('sensor.heizung_strom_jahr'))
              and (states('sensor.heizung_strom_jahr') | float(0)) >= 5.0 }}
         state: >

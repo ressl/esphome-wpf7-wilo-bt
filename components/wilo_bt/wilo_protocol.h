@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <string>
 #include <utility>
@@ -93,6 +94,56 @@ static constexpr uint16_t KEY_STATUS_0BC4 = KEY_APPLICATION_TYPE;
 static constexpr uint16_t KEY_STATUS_0BC5 = KEY_SUB_APPLICATION_TYPE;
 static constexpr uint16_t KEY_PUMP_STATUS = KEY_INSTALLATION_TYPE;
 
+// Elapsed-time checks also work if millis() or the deadline rolls over to 0.
+struct Timer {
+  uint32_t started{0};
+  uint32_t delay{0};
+  bool active{false};
+
+  void arm(uint32_t now, uint32_t ms) { started = now; delay = ms; active = true; }
+  void clear() { active = false; }
+  bool expired(uint32_t now) const { return active && uint32_t(now - started) >= delay; }
+  bool waiting(uint32_t now) const { return active && !expired(now); }
+};
+
+enum class Priority { WRITE, READBACK, BACKGROUND };
+
+// Append within each class so two control commands never trade places.
+template<typename Frame> void enqueue(std::deque<Frame> &queue, Frame frame) {
+  auto pos = queue.begin();
+  while (pos != queue.end() && pos->priority <= frame.priority) ++pos;
+  queue.insert(pos, std::move(frame));
+}
+
+inline bool is_pressure_mode(uint64_t mode) {
+  return mode == 8 || mode == 9 || mode == 10 || mode == 16 || mode == 17;
+}
+
+inline bool has_manual_setpoint(uint64_t mode) { return mode == 1 || is_pressure_mode(mode); }
+
+// Multiple mode writes may be queued. Only a read after the final write
+// can confirm the new unit and release the controls.
+struct ModeChange {
+  size_t outstanding{0};
+  int expected{-1};
+  Timer confirmation;
+
+  void begin(int target) {
+    ++outstanding;
+    expected = target;
+    confirmation.clear();
+  }
+  bool finish(bool acknowledged, uint32_t now, uint32_t timeout) {
+    if (outstanding == 0 || --outstanding != 0) return false;
+    if (acknowledged && expected >= 0) confirmation.arm(now, timeout);
+    return true;
+  }
+  bool locked() const { return outstanding != 0 || confirmation.active; }
+  void observe(uint64_t mode) {
+    if (expected >= 0 && mode == static_cast<uint64_t>(expected)) confirmation.clear();
+  }
+};
+
 struct CborValue {
   enum class Type {
     UNSIGNED,
@@ -119,11 +170,59 @@ struct CborValue {
   const CborValue *find_uint_key(uint64_t key) const;
 };
 
+// Pending writes can wait for credits or an earlier ACK. A normalized
+// value is meaningful only in the mode in which it was encoded.
+struct QueuedSetpoint {
+  uint16_t mode{0};
+  uint16_t raw{0};
+  bool applicable(const CborValue *current, const CborValue *minimum, const CborValue *maximum) const;
+};
+
+// A register has one owner (live or static), one receipt time and one
+// request sequence. Keep the sequence after expiry to discard late replies.
+class RegisterCache {
+ public:
+  bool update(const std::vector<uint16_t> &keys, const CborValue &reply, uint32_t sequence, uint32_t now,
+              bool periodic = true);
+  void invalidate(uint16_t key, uint32_t sequence);
+  bool expire(uint32_t now, uint32_t ttl);
+  void clear();
+  const CborValue *find(uint16_t key) const;
+  const std::map<uint16_t, CborValue> &values() const { return values_; }
+
+ private:
+  struct Sample {
+    uint32_t sequence{0};
+    uint32_t received{0};
+    bool periodic{true};
+  };
+  std::map<uint16_t, CborValue> values_;
+  std::map<uint16_t, Sample> samples_;
+};
+
 struct WiloEnvelope {
   uint8_t channel{0};
   uint8_t version{0};
   uint16_t declared_length{0};
   std::vector<uint8_t> payload;
+};
+
+// ATT can split a header or payload across notifications. Wilo can also
+// divide one message across several separately framed transport segments.
+class NotificationReceiver {
+ public:
+  enum class Result { MORE, COMPLETE, INVALID };
+  Result feed(const uint8_t *data, size_t len, uint32_t now, WiloEnvelope *out);
+  void clear();
+  void expire(uint32_t now);
+
+ private:
+  struct Partial {
+    std::vector<uint8_t> bytes;
+    Timer timeout;
+  };
+  Partial frame_;
+  std::map<uint8_t, Partial> segments_;
 };
 
 struct CoapMessage {
@@ -142,6 +241,10 @@ struct CoapMessage {
   uint8_t code_class() const { return static_cast<uint8_t>(this->code >> 5); }
   uint8_t code_detail() const { return static_cast<uint8_t>(this->code & 0x1F); }
   bool is_success() const { return this->code_class() == 2; }
+  bool answers(uint16_t key) const {
+    return type != 3 && (is_success() || code_class() == 4 || code_class() == 5) &&
+           token.size() == 2 && ((uint16_t(token[0]) << 8) | token[1]) == key;
+  }
 };
 
 struct BootstrapReply {
@@ -208,6 +311,8 @@ double decode_power_watts(uint64_t raw);
 double decode_energy_kwh(uint64_t raw);
 double decode_operating_hours(uint64_t raw);
 double decode_setpoint_percent(uint64_t raw);
+bool encode_percent_setpoint(double percent, uint64_t control_mode, const CborValue *min_map,
+                             const CborValue *max_map, uint16_t *out_raw_q14);
 bool compute_physical_setpoint(uint64_t raw_setpoint, uint64_t control_mode, const CborValue &scale_map,
                                double *out_value);
 bool encode_physical_setpoint(double physical_value, uint64_t control_mode, const CborValue &scale_map,

@@ -30,7 +30,7 @@ This document summarizes the CAN bus registers verified on a **Stiebel Eltron WP
 | `0x01ac` | `0x180` | `BIVALENTPARALLELTEMPERATUR_HZG` | `et_dec_val` | Display `BIVALENZ-HZG` (`°C`, e.g. `-19.0 °C` — outdoor temperature threshold enabling backup heater). |
 | `0x01ae` | `0x180` | `BIVALENZALTERNATIVTEMPERATUR_HZG` | `et_dec_val` | Display `GRENZE-HZG` (`0xa000` = `AUS` / disabled). |
 | `0x01c4` | `0x480` | `LAUFZEIT_WP1` | `et_default` | Compressor total runtime (`h`). |
-| `0x01cc` | `0x480` | `STILLSTANDZEIT_0` | `et_default` | Remaining compressor anti-short-cycle lockout (`min`, `0` = ready). |
+| `0x01cc` | `0x480` | `STILLSTANDZEIT_0` | `et_default` | Remaining compressor lockout in seconds (`0` = no remaining timer). The legacy ESPHome unit label is `min`. The dashboard uses raw seconds. |
 | `0x01d6` | `0x180` | `WPVORLAUFIST` | `et_dec_val` | Heat pump flow temperature (`°C`). |
 | `0x01d4` | `0x180` | `QUELLE_IST` | `et_dec_val` | Brine / source inlet temperature (`°C`). |
 | `0x01e8` | `0x180` | `MAX_HEIZUNG_TEMP` | `et_dec_val` | Display `VORLAUFMAX-HZG` (`°C`, e.g. `60.0 °C`). |

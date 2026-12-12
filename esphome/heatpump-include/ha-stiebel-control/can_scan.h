@@ -13,7 +13,9 @@
  * Results:
  *   - hits (answers with a value other than 0x8000 = "not available") are
  *     published retained to MQTT  heatingpump/scan/<canid>/<index>  and logged
- *     with tag CAN_SCAN, and kept in RAM for "CAN-Scan Ergebnisse erneut senden"
+ *     with tag CAN_SCAN. The replay cache holds up to 4096 distinct
+ *     member/index pairs (see stored/not_stored). Match scan_id to status
+ *     when consuming retained messages, including after an ESP reboot.
  *   - progress: text sensor "CAN-Scan Status" + MQTT heatingpump/scan/status
  *
  * Load: one scan request every CAN_SCAN_PERIOD_MS (750 ms) on top of the regular
@@ -34,11 +36,12 @@ struct CanScanPending {
     uint32_t sentMs;
 };
 
-struct CanScanHit {
-    uint16_t canId;
-    uint16_t index;
-    uint16_t raw;
-};
+using CanScanHit = wpf7::ScanHit;
+static constexpr size_t CAN_SCAN_CACHE_LIMIT = 4096;
+static char canScanId[17] = {};
+static uint32_t canScanNotStored = 0;
+static std::string canScanState;
+static std::vector<CanScanHit> canScanPrevious;
 
 static bool canScanActive = false;
 static int canScanPhase = 0;                 // 1 = member discovery, 2 = index sweep
@@ -75,19 +78,21 @@ static uint32_t canScanTotalPlanned()
 
 static void canScanPublishStatus(const char *state)
 {
-    char text[128];
+    canScanState = state;
+    char text[192];
     uint32_t mins = (millis() - canScanStartMs) / 60000UL;
     if (canScanPhase == 1) {
         snprintf(text, sizeof(text), "%s: Phase 1 Teilnehmer %u/%u, %u antworten",
                  state, (unsigned) canScanMemberPos, (unsigned) CAN_SCAN_MEMBER_COUNT, (unsigned) canScanAlive.size());
     } else {
-        snprintf(text, sizeof(text), "%s: %u Anfragen, %u Treffer, %u n.v., %u Geraete, %u min",
+        snprintf(text, sizeof(text), "%s: %u Anfragen, %u Treffer, %u n.v., %u Geraete, %u min, %u gespeichert, %u ausgelassen",
                  state, (unsigned) canScanSent, (unsigned) canScanHits, (unsigned) canScanNa,
-                 (unsigned) canScanAliveList.size(), (unsigned) mins);
+                 (unsigned) canScanAliveList.size(), (unsigned) mins,
+                 (unsigned) canScanHitList.size(), (unsigned) canScanNotStored);
     }
     id(can_scan_status).publish_state(text);
 
-    char json[320];
+    char json[512];
     std::string alive;
     for (uint32_t c : canScanAlive) {
         char b[8];
@@ -95,10 +100,11 @@ static void canScanPublishStatus(const char *state)
         alive += b;
     }
     snprintf(json, sizeof(json),
-             "{\"state\":\"%s\",\"phase\":%d,\"sent\":%u,\"answers\":%u,\"hits\":%u,\"na\":%u,"
-             "\"alive\":[%s],\"planned\":%u,\"minutes\":%u}",
-             state, canScanPhase, (unsigned) canScanSent, (unsigned) canScanAnswers, (unsigned) canScanHits,
-             (unsigned) canScanNa, alive.c_str(), (unsigned) canScanTotalPlanned(), (unsigned) mins);
+             "{\"scan_id\":\"%s\",\"state\":\"%s\",\"phase\":%d,\"sent\":%u,\"answers\":%u,\"hits\":%u,\"na\":%u,"
+             "\"stored\":%u,\"not_stored\":%u,\"alive\":[%s],\"planned\":%u,\"minutes\":%u}",
+             canScanId, state, canScanPhase, (unsigned) canScanSent, (unsigned) canScanAnswers, (unsigned) canScanHits,
+             (unsigned) canScanNa, (unsigned) canScanHitList.size(), (unsigned) canScanNotStored,
+             alive.c_str(), (unsigned) canScanTotalPlanned(), (unsigned) mins);
     id(mqtt_client).publish("heatingpump/scan/status", json, strlen(json), 0, true);
     canScanLastStatusMs = millis();
 }
@@ -131,6 +137,13 @@ static bool canScanSendRead(uint32_t canId, uint16_t index)
     return true;
 }
 
+static void canScanClearHit(const CanScanHit &h)
+{
+    char topic[48];
+    snprintf(topic, sizeof(topic), "heatingpump/scan/%03x/%04x", (unsigned) h.canId, (unsigned) h.index);
+    id(mqtt_client).publish(topic, "", 0, 0, true);
+}
+
 static void canScanPublishHit(const CanScanHit &h)
 {
     const ElsterIndex *ei = GetElsterIndex(h.index);
@@ -146,11 +159,11 @@ static void canScanPublishHit(const CanScanHit &h)
     const CanMember &cm = lookupCanMember(h.canId);
     char topic[48];
     snprintf(topic, sizeof(topic), "heatingpump/scan/%03x/%04x", (unsigned) h.canId, (unsigned) h.index);
-    char json[224];
+    char json[384];
     snprintf(json, sizeof(json),
-             "{\"member\":\"%s\",\"can_id\":\"0x%03x\",\"index\":\"0x%04x\",\"name\":\"%s\",\"type\":\"%s\","
+             "{\"scan_id\":\"%s\",\"member\":\"%s\",\"can_id\":\"0x%03x\",\"index\":\"0x%04x\",\"name\":\"%s\",\"type\":\"%s\","
              "\"raw\":\"0x%04x\",\"value\":\"%s\"}",
-             cm.Name, (unsigned) h.canId, (unsigned) h.index, ei->Name, ElsterTypeStr[ei->Type],
+             canScanId, cm.Name, (unsigned) h.canId, (unsigned) h.index, ei->Name, ElsterTypeStr[ei->Type],
              (unsigned) h.raw, val);
     id(mqtt_client).publish(topic, json, strlen(json), 0, true);
     ESP_LOGI("CAN_SCAN", "HIT %s (0x%03x) 0x%04x %s = %s (raw 0x%04x)", cm.Name, (unsigned) h.canId,
@@ -177,6 +190,9 @@ void canScanStart()
         return;
     }
     canScanActive = true;
+    canScanReadyPublished = true;
+    snprintf(canScanId, sizeof(canScanId), "%08x%08x", (unsigned) esp_random(), (unsigned) esp_random());
+    canScanNotStored = 0;
     canScanPhase = 1;
     canScanMemberPos = 0;
     canScanProbePos = 0;
@@ -184,6 +200,9 @@ void canScanStart()
     canScanSent = canScanAnswers = canScanHits = canScanNa = 0;
     canScanAlive.clear();
     canScanAliveList.clear();
+    // If a previous cleanup was interrupted, no new scan reads could have
+    // started yet. Keep draining that list before publishing any new hits.
+    if (canScanPrevious.empty()) canScanPrevious.swap(canScanHitList);
     canScanHitList.clear();
     canScanHitList.reserve(1024);
     memset(canScanRing, 0, sizeof(canScanRing));
@@ -196,18 +215,18 @@ void canScanStart()
 
 void canScanRepublish()
 {
+    if (canScanState.empty()) return;
+    const std::string state = canScanState;
+    canScanPublishStatus(state.c_str());
     for (const CanScanHit &h : canScanHitList) canScanPublishHit(h);
-    ESP_LOGI("CAN_SCAN", "Republished %u hits", (unsigned) canScanHitList.size());
+    ESP_LOGI("CAN_SCAN", "Replay requested for %u stored topics (%u hits not cached)",
+             (unsigned) canScanHitList.size(), (unsigned) canScanNotStored);
 }
 
-// Called from processAndUpdate() for every received frame that is not a read request
+// Called from processAndUpdate() for read responses addressed to this PC.
 bool canScanOnFrame(uint32_t can_id, const std::vector<uint8_t> &msg)
 {
-    if (!canScanActive || msg.size() < 7) return false;
-
-    // Only answers addressed to us (PC 0x680) belong to the scan
-    const uint32_t receiver = ((uint32_t)(msg[0] & 0xf0) << 3) | (msg[1] & 0x07);
-    if (receiver != CanMembers[cm_pc].CanId) return false;
+    if (!canScanActive || !wpf7::responseFor(msg.data(), msg.size(), CanMembers[cm_pc].CanId)) return false;
 
     uint16_t index, raw;
     if (msg[2] == 0xfa) {
@@ -221,8 +240,8 @@ bool canScanOnFrame(uint32_t can_id, const std::vector<uint8_t> &msg)
     const uint32_t now = millis();
     bool matched = false;
     for (CanScanPending &p : canScanRing) {
-        if (p.sentMs != 0 && p.canId == can_id && p.index == index && (uint32_t)(now - p.sentMs) < 5000) {
-            p.sentMs = 0;
+        if (p.canId == can_id && p.canId != 0 && p.index == index && wpf7::waitingForReply(now, p.sentMs)) {
+            p.canId = 0;
             matched = true;
             break;
         }
@@ -231,13 +250,17 @@ bool canScanOnFrame(uint32_t can_id, const std::vector<uint8_t> &msg)
 
     canScanAnswers++;
     if (canScanPhase == 1) canScanAlive.insert(can_id);
-    if (raw == 0x8000) {
+    const CanScanHit h = {(uint16_t) can_id, index, raw};
+    if (!wpf7::rememberScanHit(canScanHitList, h, CAN_SCAN_CACHE_LIMIT)) {
+        if (++canScanNotStored == 1)
+            ESP_LOGW("CAN_SCAN", "Replay cache full, additional hits will only be published live");
+    }
+    if (wpf7::isUnavailable(raw)) {
         canScanNa++;
+        canScanClearHit(h);
         return true;
     }
     canScanHits++;
-    CanScanHit h = {(uint16_t) can_id, index, raw};
-    if (canScanHitList.size() < 4096) canScanHitList.push_back(h);
     canScanPublishHit(h);
     return true;
 }
@@ -265,6 +288,15 @@ void canScanTick()
     if ((uint32_t)(now - canScanLastStatusMs) > 30000UL) {
         canScanPublishStatus("laeuft");
     }
+    // Pace deletion of retained results from the preceding run. Consumers
+    // can also discard old scan_ids after a reboot or interrupted MQTT link.
+    if (!canScanPrevious.empty()) {
+        for (int i = 0; i < 16 && !canScanPrevious.empty(); ++i) {
+            canScanClearHit(canScanPrevious.back());
+            canScanPrevious.pop_back();
+        }
+        return;
+    }
     if ((uint32_t)(now - canScanLastSendMs) < CAN_SCAN_PERIOD_MS) return;
 
     if (canScanPhase == 1) {
@@ -273,7 +305,7 @@ void canScanTick()
             canScanProbePos = 0;
         }
         if (canScanMemberPos >= CAN_SCAN_MEMBER_COUNT) {
-            if ((uint32_t)(now - canScanLastSendMs) < 3000UL) return;   // wait for late answers
+            if (wpf7::waitingForReply(now, canScanLastSendMs)) return;   // wait for late answers
             canScanAliveList.assign(canScanAlive.begin(), canScanAlive.end());
             if (canScanAliveList.empty()) {
                 canScanStop("fertig: kein Teilnehmer hat geantwortet");
@@ -316,7 +348,7 @@ void canScanTick()
         canScanTablePos = 1;
         memset(canScanSeen, 0, sizeof(canScanSeen));
     }
-    if ((uint32_t)(now - canScanLastSendMs) < 3000UL) return;   // wait for late answers
+    if (wpf7::waitingForReply(now, canScanLastSendMs)) return;   // wait for late answers
     canScanStop("fertig");
 }
 

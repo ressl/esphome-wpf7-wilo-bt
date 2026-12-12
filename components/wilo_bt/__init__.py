@@ -391,6 +391,7 @@ async def to_code(config):
     await cg.register_component(var, config)
     await ble_client.register_ble_node(var, config)
 
+    cg.add(var.set_update_interval(config[CONF_UPDATE_INTERVAL]))
     cg.add(var.set_config_poll_interval_ms(config[CONF_CONFIG_POLL_INTERVAL]))
     cg.add(var.set_debug_protocol(config[CONF_DEBUG_PROTOCOL]))
     if CONF_PIN in config:

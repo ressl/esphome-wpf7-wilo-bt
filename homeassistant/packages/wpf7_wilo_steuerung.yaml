@@ -8,15 +8,13 @@
 #   WPF 7 Datenblatt (S. 15): Mindestvolumenstrom warme Seite = 0,70 m³/h.
 #
 #   Bausteine:
-#     1. Mindestdurchfluss-Schutz (default ON):
-#        Erkennt über ESP32-Sensor (< 0,75 m³/h für >= 15 s bei aktivem
-#        Verdichter oder Quellenpumpe) Unterdurchfluss, hebt Wilo-Sollwert
-#        sofort um +0,5 m (max. 3,5 m) an und warnt per Benachrichtigung.
-#     2. Optionale Standby-Absenkung (default OFF — per Schalter aktivierbar):
-#        Hebt Wilo SOFORT auf Betriebs-Sollwert an, sobald die Quellenpumpe
-#        (Bit 8 — 30 s VOR Verdichterstart!), der Verdichter, Brenner oder
-#        Shelly > 200 W aktiv wird. Senkt erst nach Ablauf der Nachlaufzeit
-#        im reinen Leerlauf auf den Standby-Sollwert ab.
+#     1. Mindestdurchfluss-Schutz (per Schalter aktivierbar)
+#        Bei < 0,75 m³/h für mindestens 15 s unter Last warnt HA und fordert
+#        bei aktueller Messung +0,5 m an (max. 3,5 m, nur in Druckregelung).
+#     2. Optionale Standby-Absenkung
+#        Reagiert auf die beobachtete Gesamtanforderung. Die Quellenpumpe
+#        kann einen Vorlauf anzeigen. Die CAN-Abfrage garantiert keinen
+#        festen Abstand zum Verdichterstart. Absenken erst nach Nachlauf.
 #     3. Störungs- & Heizstab-Alarm:
 #        Meldet aktive WPM-i-Störungen (0x0001) sowie Heizstab-Einsatz
 #        (DHC1/DHC2 aus SAMMEL_RELAISSTATUS 0x0a20 Bits 0/1).
@@ -31,6 +29,62 @@ input_boolean:
   wpf7_wilo_standby_absenkung:
     name: "Wilo Standby-Absenkung"
     icon: mdi:pump-off
+
+  # HA restores the last state of this helper across restarts.
+  wpf7_wilo_reset_pending:
+    name: "Wilo Rückstellung ausstehend"
+    icon: mdi:timer-sand
+
+template:
+  - sensor:
+      # last_changed on this entity tracks the end of *all* demand. Power
+      # fluctuations below 200 W do not restart the idle interval.
+      - name: "WPF7 Gesamtanforderung"
+        unique_id: wpf7_gesamtanforderung
+        state: >-
+          {% set rel = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell', 'on') %}
+          {% set burner = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_brennerdaten_aktuell', 'on') %}
+          {% set q = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_quellenpumpe') %}
+          {% set v = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais') %}
+          {% set b = states('binary_sensor.stiebel_eltron_wpf_7_brenner') %}
+          {% set p = states('sensor.wpf7_shelly_leistung') %}
+          {% set low = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig') %}
+          {% if (rel and (q == 'on' or v == 'on')) or (burner and b == 'on')
+                or (is_number(p) and p | float > 200) or low == 'on' %}
+            Betrieb
+          {% elif rel and burner and q == 'off' and v == 'off' and b == 'off'
+                  and is_number(p) and p | float <= 200 and low == 'off' %}
+            Leerlauf
+          {% else %}
+            Unbekannt
+          {% endif %}
+
+      # A code change must update the same notification, even when the
+      # underlying binary fault flag remains on throughout.
+      - name: "WPF7 Fehlertext"
+        unique_id: wpf7_fehlertext
+        availability: >-
+          {% set txt = states('sensor.utility_room_stiebel_eltron_wpf_7_fehlerstatus_klartext') %}
+          {% set active = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv') %}
+          {{ is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storungsdaten_aktuell', 'on')
+             and txt not in ['unknown', 'unavailable', 'unbekannt', '']
+             and ((active == 'off' and txt == 'Keine Störung') or (active == 'on' and txt != 'Keine Störung')) }}
+        state: "{{ states('sensor.utility_room_stiebel_eltron_wpf_7_fehlerstatus_klartext') }}"
+
+  - binary_sensor:
+      - name: "WPF7 Wilo bereit"
+        unique_id: wpf7_wilo_bereit
+        state: >-
+          {% set flow = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom') %}
+          {% set mode = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_regelungsart_code') | int(-1) %}
+          {% set actual = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_sollwert') %}
+          {% set control = states('number.utility_room_stiebel_eltron_wpf_7_wilo_sollwert_forderhohe') %}
+          {{ is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_verbunden', 'on')
+             and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_authentifiziert', 'on')
+             and mode in [8, 9, 10, 16, 17]
+             and is_number(flow) and flow | float >= 0
+             and is_number(control) and is_number(actual)
+             and (control | float - actual | float) | abs <= 0.06 }}
 
 input_number:
   wpf7_wilo_sollwert_betrieb:
@@ -81,24 +135,34 @@ automation:
         for:
           minutes: 1
         id: recovered
-    condition:
-      - condition: or
-        conditions:
-          - condition: trigger
-            id: recovered
-          - condition: and
-            conditions:
-              - condition: state
-                entity_id: input_boolean.wpf7_wilo_mindestdurchfluss_schutz
-                state: "on"
-              - condition: state
-                entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig
-                state: "on"
+    variables:
+      alarm: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig
+      wilo_num: number.utility_room_stiebel_eltron_wpf_7_wilo_sollwert_forderhohe
+      flow: "{{ states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom') | float(none) }}"
+      cur_h: "{{ states(wilo_num) | float(none) }}"
+      new_h: "{{ [3.5, cur_h + 0.5] | min | round(1) if cur_h is number else none }}"
+      live_demand: >-
+        {{ is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell', 'on')
+           and (is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_quellenpumpe', 'on')
+                or is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais', 'on')
+                or is_state('binary_sensor.heizung_verdichter_lauft', 'on')) }}
+      raise_head: >-
+        {{ is_state('binary_sensor.wpf7_wilo_bereit', 'on') and live_demand
+           and flow is number and 0 <= flow < 0.75 and cur_h is number
+           and new_h is number and new_h > cur_h + 0.05 }}
     action:
       - choose:
           - conditions:
-              - condition: trigger
-                id: recovered
+              - condition: state
+                entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig
+                state: "off"
+                for: "00:01:00"
+              - condition: template
+                value_template: >-
+                  {{ is_state('sensor.wpf7_gesamtanforderung', 'Leerlauf')
+                     or (is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_verbunden', 'on')
+                         and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_authentifiziert', 'on')
+                         and flow is number and flow >= 0.78) }}
             sequence:
               - action: persistent_notification.dismiss
                 data:
@@ -107,63 +171,53 @@ automation:
               - condition: state
                 entity_id: input_boolean.wpf7_wilo_mindestdurchfluss_schutz
                 state: "on"
-              - condition: state
-                entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig
-                state: "on"
+              - condition: template
+                value_template: "{{ is_state(alarm, 'on') }}"
             sequence:
-              - variables:
-                  flow: "{{ states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom') | float(0) | round(2) }}"
-                  cur_h: "{{ states('number.utility_room_stiebel_eltron_wpf_7_wilo_sollwert_forderhohe') | float(2.5) }}"
-                  new_h: "{{ [3.5, (cur_h + 0.5)] | min | round(1) }}"
-                  wilo_ready: >-
-                    {{ is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_verbunden', 'on')
-                       and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_authentifiziert', 'on') }}
-              - if:
-                  - condition: template
-                    value_template: "{{ wilo_ready and new_h > cur_h + 0.05 }}"
-                then:
-                  - action: number.set_value
-                    target:
-                      entity_id: number.utility_room_stiebel_eltron_wpf_7_wilo_sollwert_forderhohe
-                    data:
-                      value: "{{ new_h }}"
-                  - action: logbook.log
-                    data:
-                      name: "WPF 7 Durchfluss-Schutz"
-                      message: "Durchfluss zu niedrig ({{ flow }} m³/h < 0,75 m³/h): Wilo-Förderhöhe von {{ cur_h }} m auf {{ new_h }} m erhöht."
-                      entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig
+              # Keep the warning even if a service call fails or BLE drops.
               - action: persistent_notification.create
                 data:
                   notification_id: wpf7_low_flow
                   title: "WPF 7: Heizungs-Durchfluss zu niedrig"
                   message: >-
-                    Aktueller Wilo-Volumenstrom: **{{ flow }} m³/h** (WPF-7-Minimum: 0,70 m³/h).
-                    {% if wilo_ready and new_h > cur_h + 0.05 %}
-                    Förderhöhe wurde automatisch von {{ cur_h }} m auf **{{ new_h }} m** angehoben.
+                    {% if flow is number and flow >= 0 %}
+                      Der Wilo-Volumenstrom beträgt **{{ flow | round(2) }} m³/h**.
+                    {% else %}
+                      Der letzte Alarm ist weiterhin offen. Es fehlt eine aktuelle Durchflussmessung.
                     {% endif %}
+                    Der Mindestwert der WPF 7 beträgt 0,70 m³/h.
                     Bitte prüfen, ob zu viele FBH-Heizkreise geschlossen sind.
+              - if:
+                  - condition: template
+                    value_template: "{{ raise_head }}"
+                then:
+                  - action: number.set_value
+                    target:
+                      entity_id: "{{ wilo_num }}"
+                    data:
+                      value: "{{ new_h }}"
+                  - action: logbook.log
+                    data:
+                      name: "WPF 7 Durchfluss-Schutz"
+                      message: >-
+                        Bei {{ flow | round(2) }} m³/h wurde eine Förderhöhe von {{ new_h }} m angefordert.
+                        Zuvor meldete die Pumpe {{ cur_h }} m.
+                      entity_id: "{{ alarm }}"
 
   # =========================================================================
   # 2) Optionale Standby-Absenkung der Wilo-Förderhöhe
   # =========================================================================
   - id: wpf7_wilo_standby_absenkung
     alias: "WPF 7: Wilo Standby-Absenkung"
-    mode: restart
+    mode: queued
     trigger:
-      # Sofortige Anhebung 30 s VOR Verdichterstart über Quellenpumpe (Bit 8)!
       - platform: state
-        entity_id:
-          - binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_quellenpumpe
-          - binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais
-          - binary_sensor.stiebel_eltron_wpf_7_brenner
-        to: "on"
-        id: demand_on
-      - platform: numeric_state
-        entity_id: sensor.shelly_power_meter_heating_pump_total_active_power
-        above: 200
+        entity_id: sensor.wpf7_gesamtanforderung
+        to: "Betrieb"
         id: demand_on
       - platform: state
         entity_id: input_boolean.wpf7_wilo_standby_absenkung
+        from: "on"
         to: "off"
         id: disabled
       - platform: state
@@ -174,107 +228,91 @@ automation:
         entity_id:
           - input_number.wpf7_wilo_sollwert_betrieb
           - input_number.wpf7_wilo_sollwert_standby
-        for:
-          seconds: 5
+        for: "00:00:05"
         id: config_changed
       - platform: time_pattern
         minutes: "/1"
         id: tick
-    condition:
-      - condition: or
-        conditions:
-          - condition: trigger
-            id: disabled
-          - condition: state
-            entity_id: input_boolean.wpf7_wilo_standby_absenkung
-            state: "on"
     variables:
       wilo_num: number.utility_room_stiebel_eltron_wpf_7_wilo_sollwert_forderhohe
-      wilo_ready: >-
-        {{ is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_verbunden', 'on')
-           and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_authentifiziert', 'on')
-           and is_number(states(wilo_num)) }}
-      cur_h: "{{ states(wilo_num) | float(2.5) }}"
-      soll_betrieb: "{{ states('input_number.wpf7_wilo_sollwert_betrieb') | float(2.5) | round(1) }}"
-      soll_standby: "{{ [states('input_number.wpf7_wilo_sollwert_standby') | float(1.5), soll_betrieb] | min | round(1) }}"
-      nachlauf_s: "{{ (states('input_number.wpf7_wilo_nachlauf_min') | float(5)) * 60 }}"
-      hp_active: >-
-        {{ is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_quellenpumpe', 'on')
-           or is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais', 'on')
-           or is_state('binary_sensor.stiebel_eltron_wpf_7_brenner', 'on')
-           or (states('sensor.shelly_power_meter_heating_pump_total_active_power') | float(0) > 200)
-           or is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig', 'on') }}
-      idle_s: >-
-        {% set now_ts = as_timestamp(now()) %}
-        {% set e_q = states['binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_quellenpumpe'] %}
-        {% set e_v = states['binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais'] %}
-        {% set e_b = states['binary_sensor.stiebel_eltron_wpf_7_brenner'] %}
-        {% set t_q = as_timestamp(e_q.last_changed, now_ts) if e_q is not none else now_ts %}
-        {% set t_v = as_timestamp(e_v.last_changed, now_ts) if e_v is not none else now_ts %}
-        {% set t_b = as_timestamp(e_b.last_changed, now_ts) if e_b is not none else now_ts %}
-        {{ now_ts - ([t_q, t_v, t_b] | max) }}
+      enabled_switch: input_boolean.wpf7_wilo_standby_absenkung
+      pending: input_boolean.wpf7_wilo_reset_pending
     action:
+      - if:
+          - condition: trigger
+            id: disabled
+        then:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: "{{ pending }}"
+      - if:
+          - condition: template
+            value_template: "{{ is_state(enabled_switch, 'on') and is_state(pending, 'on') }}"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: "{{ pending }}"
+      - condition: template
+        value_template: >-
+          {{ (is_state(enabled_switch, 'on') or (is_state(enabled_switch, 'off') and is_state(pending, 'on')))
+             and is_state('binary_sensor.wpf7_wilo_bereit', 'on')
+             and is_number(states(wilo_num))
+             and is_number(states('input_number.wpf7_wilo_sollwert_betrieb')) }}
+      - variables:
+          cur_h: "{{ states(wilo_num) | float }}"
+          soll_betrieb: "{{ states('input_number.wpf7_wilo_sollwert_betrieb') | float | round(1) }}"
+          standby: "{{ states('input_number.wpf7_wilo_sollwert_standby') | float(none) }}"
+          nachlauf: "{{ states('input_number.wpf7_wilo_nachlauf_min') | float(none) }}"
+          idle_s: >-
+            {% if is_state('sensor.wpf7_gesamtanforderung', 'Leerlauf') %}
+              {{ (now() - states.sensor.wpf7_gesamtanforderung.last_changed).total_seconds() }}
+            {% else %}
+              0
+            {% endif %}
+          settled: >-
+            {{ is_state('sensor.wpf7_gesamtanforderung', 'Leerlauf')
+               and nachlauf is number and nachlauf > 0 and idle_s >= nachlauf * 60 }}
+          target_h: >-
+            {% if is_state(enabled_switch, 'off') %}
+              {{ soll_betrieb }}
+            {% elif is_state('sensor.wpf7_gesamtanforderung', 'Betrieb') %}
+              {{ [cur_h, soll_betrieb] | max }}
+            {% elif settled and standby is number %}
+              {{ [standby, soll_betrieb] | min | round(1) }}
+            {% else %}
+              {{ none }}
+            {% endif %}
       - choose:
-          # Beim Ausschalten der Standby-Absenkung einmalig zurück auf Betriebs-Sollwert
+          # Clear only when the readback confirms the requested reset.
           - conditions:
-              - condition: trigger
-                id: disabled
               - condition: template
-                value_template: "{{ wilo_ready and (cur_h - soll_betrieb) | abs > 0.05 }}"
+                value_template: "{{ (cur_h - soll_betrieb) | abs <= 0.05 }}"
+              - condition: state
+                entity_id: input_boolean.wpf7_wilo_reset_pending
+                state: "on"
+                for: "00:00:15"
+            sequence:
+              - action: input_boolean.turn_off
+                target:
+                  entity_id: "{{ pending }}"
+          - conditions:
+              - condition: template
+                value_template: >-
+                  {{ target_h is number and (target_h - cur_h) | abs > 0.05
+                     and (target_h > cur_h or settled)
+                     and not (is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz', 'on')
+                              and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig', 'on')) }}
             sequence:
               - action: number.set_value
                 target:
                   entity_id: "{{ wilo_num }}"
                 data:
-                  value: "{{ soll_betrieb }}"
+                  value: "{{ target_h }}"
               - action: logbook.log
                 data:
                   name: "WPF 7 Wilo Steuerung"
-                  message: "Standby-Absenkung deaktiviert: Förderhöhe zurück auf {{ soll_betrieb }} m."
-                  entity_id: input_boolean.wpf7_wilo_standby_absenkung
-          # Wenn Funktion aktiv und Wilo bereit
-          - conditions:
-              - condition: state
-                entity_id: input_boolean.wpf7_wilo_standby_absenkung
-                state: "on"
-              - condition: template
-                value_template: "{{ wilo_ready }}"
-            sequence:
-              - choose:
-                  # Wärmepumpe startet / läuft -> sofort auf Betriebs-Sollwert (nie tiefer als aktueller Schutz-Wert)
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ hp_active }}"
-                    sequence:
-                      - if:
-                          - condition: template
-                            value_template: "{{ cur_h < soll_betrieb - 0.05 }}"
-                        then:
-                          - action: number.set_value
-                            target:
-                              entity_id: "{{ wilo_num }}"
-                            data:
-                              value: "{{ soll_betrieb }}"
-                          - action: logbook.log
-                            data:
-                              name: "WPF 7 Wilo Steuerung"
-                              message: "WP-Anforderung aktiv: Förderhöhe {{ cur_h }} m -> {{ soll_betrieb }} m."
-                              entity_id: input_boolean.wpf7_wilo_standby_absenkung
-                  # Reiner Leerlauf + Nachlaufzeit abgelaufen -> auf Standby-Sollwert absenken
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ not hp_active and (idle_s | float(0)) >= (nachlauf_s | float(300)) and (cur_h - soll_standby) | abs > 0.05 }}"
-                    sequence:
-                      - action: number.set_value
-                        target:
-                          entity_id: "{{ wilo_num }}"
-                        data:
-                          value: "{{ soll_standby }}"
-                      - action: logbook.log
-                        data:
-                          name: "WPF 7 Wilo Steuerung"
-                          message: "WP im Leerlauf (> {{ (nachlauf_s / 60) | int }} min): Förderhöhe {{ cur_h }} m -> {{ soll_standby }} m."
-                          entity_id: input_boolean.wpf7_wilo_standby_absenkung
+                  message: "Förderhöhe {{ target_h }} m angefordert. Letzte Rückmeldung {{ cur_h }} m."
+                  entity_id: "{{ enabled_switch }}"
 
   # =========================================================================
   # 3) Störungs- & Heizstab-Alarme (WPM i 0x0001 & DHC1/DHC2 aus 0x0a20)
@@ -284,17 +322,11 @@ automation:
     mode: parallel
     trigger:
       - platform: state
-        entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv
-        to: "on"
+        entity_id: sensor.wpf7_fehlertext
+        to: null
         for:
           seconds: 30
-        id: wp_fault_on
-      - platform: state
-        entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv
-        to: "off"
-        for:
-          seconds: 30
-        id: wp_fault_off
+        id: wp_fault_changed
       - platform: state
         entity_id:
           - binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1
@@ -307,10 +339,14 @@ automation:
       - choose:
           - conditions:
               - condition: trigger
-                id: wp_fault_on
+                id: wp_fault_changed
+              - condition: template
+                value_template: >-
+                  {{ has_value('sensor.wpf7_fehlertext')
+                     and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv', 'on') }}
             sequence:
               - variables:
-                  err_txt: "{{ states('sensor.utility_room_stiebel_eltron_wpf_7_fehlerstatus_klartext') }}"
+                  err_txt: "{{ states('sensor.wpf7_fehlertext') }}"
               - action: persistent_notification.create
                 data:
                   notification_id: wpf7_fault
@@ -323,7 +359,13 @@ automation:
                   entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv
           - conditions:
               - condition: trigger
-                id: wp_fault_off
+                id: wp_fault_changed
+              - condition: state
+                entity_id: sensor.wpf7_fehlertext
+                state: "Keine Störung"
+              - condition: state
+                entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv
+                state: "off"
             sequence:
               - action: persistent_notification.dismiss
                 data:
@@ -331,6 +373,9 @@ automation:
           - conditions:
               - condition: trigger
                 id: dhc_on
+              - condition: state
+                entity_id: binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell
+                state: "on"
             sequence:
               - action: persistent_notification.create
                 data:
@@ -340,7 +385,7 @@ automation:
                     {{ trigger.to_state.name }} ist seit über 1 Minute aktiv
                     (Vorlauf: {{ states('sensor.stiebel_eltron_wpf_7_wp_vorlauf_ist') }} °C,
                     Quelle: {{ states('sensor.utility_room_stiebel_eltron_wpf_7_quellen_isttemperatur_sole') }} °C,
-                    Leistung: {{ states('sensor.shelly_power_meter_heating_pump_total_active_power') }} W).
+                    Leistung: {{ states('sensor.wpf7_shelly_leistung') }} W).
               - action: logbook.log
                 data:
                   name: "WPF 7 Heizstab"

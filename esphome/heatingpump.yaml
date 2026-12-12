@@ -101,6 +101,12 @@
 #    and Heißgas-Überhitzung publish cleanly when compressor starts after standby
 #
 
+# 2.9.3-wpf7.1 (2026-12-12)
+#  - track CAN and Wilo data freshness for the heat pump and HA controls
+#  - reconcile SG Ready changes and Wilo writes with device feedback
+#  - correct CAN decoding, diagnostics, power calculations and clock sync
+#
+
 packages:
   native_sensors: !include heatpump-include/native_sensors.yaml
   can_diagnostics: !include heatpump-include/can_diagnostics.yaml
@@ -119,7 +125,15 @@ esphome:
   friendly_name: "Stiebel Eltron WPF 7"
   project:
     name: "ressl.esphome-wpf7-wilo-bt"
-    version: "2.9.2-wpf7.1"
+    version: "2.9.3-wpf7.1"
+  on_boot:
+    - priority: -100
+      then:
+        - lambda: sgReadyInit();
+        - delay: 5min
+        - wait_until:
+            lambda: 'return id(homeassistant_time).now().is_valid();'
+        - script.execute: sync_wpm_clock
   includes:
     - heatpump-include/ha-stiebel-control/elster/ElsterTable.h
     - heatpump-include/ha-stiebel-control/elster/KElsterTable.h
@@ -127,6 +141,7 @@ esphome:
     - heatpump-include/ha-stiebel-control/elster/NUtils.h
     - heatpump-include/ha-stiebel-control/elster/NUtils.cpp
     - heatpump-include/ha-stiebel-control/elster/NTypes.h
+    - heatpump-include/ha-stiebel-control/wpf7_logic.h
     - heatpump-include/ha-stiebel-control/config.h
     - heatpump-include/ha-stiebel-control/language_select.h
     - heatpump-include/ha-stiebel-control/lang_base.h
@@ -200,41 +215,25 @@ time:
         minutes: 0
         hours: 3
         then:
-          - lambda: |-
-              auto now = id(homeassistant_time).now();
-              if (!now.is_valid()) {
-                ESP_LOGW("TIME_SYNC", "HA time not available, skipping sync");
-                return;
-              }
-              char time_str[9];
-              snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", now.hour, now.minute, now.second);
-              char date_str[11];
-              snprintf(date_str, sizeof(date_str), "20%02d-%02d-%02d", now.year % 100, now.month, now.day_of_month);
-              ESP_LOGI("TIME_SYNC", "Syncing WPM i clock: %s %s", date_str, time_str);
-              updateTime(CanMembers[cm_manager], time_str);
-              delay(500);
-              updateDate(CanMembers[cm_manager], date_str);
-      # Also sync on boot (5 min after start to ensure HA connection)
-      - seconds: 0
-        minutes: 5
-        then:
-          - if:
-              condition:
-                lambda: 'return id(homeassistant_time).now().is_valid();'
-              then:
-                - lambda: |-
-                    static bool boot_synced = false;
-                    if (boot_synced) return;
-                    boot_synced = true;
-                    auto now = id(homeassistant_time).now();
-                    char time_str[9];
-                    snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", now.hour, now.minute, now.second);
-                    char date_str[11];
-                    snprintf(date_str, sizeof(date_str), "20%02d-%02d-%02d", now.year % 100, now.month, now.day_of_month);
-                    ESP_LOGI("TIME_SYNC", "Boot sync WPM i clock: %s %s", date_str, time_str);
-                    updateTime(CanMembers[cm_manager], time_str);
-                    delay(500);
-                    updateDate(CanMembers[cm_manager], date_str);
+          - script.execute: sync_wpm_clock
+
+script:
+  - id: sync_wpm_clock
+    mode: single
+    then:
+      - lambda: |-
+          auto now = id(homeassistant_time).now();
+          if (!now.is_valid() || now.year < 2000 || now.year > 2099) return;
+          char time_str[12];
+          if (snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", now.hour, now.minute, now.second) != 8) return;
+          updateTime(CanMembers[cm_manager], time_str);
+      - delay: 500ms
+      - lambda: |-
+          auto now = id(homeassistant_time).now();
+          if (!now.is_valid() || now.year < 2000 || now.year > 2099) return;
+          char date_str[14];
+          if (snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", now.year, now.month, now.day_of_month) != 10) return;
+          updateDate(CanMembers[cm_manager], date_str);
 
 #########################################
 #                                       #
@@ -422,6 +421,11 @@ sensor:
   - platform: homeassistant
     name: "Elektrische Leistung"
     id: shelly_active_power
+    on_value:
+      then:
+        - lambda: |-
+            if (std::isfinite(x)) shellySample.mark(millis());
+            else shellySample.valid = false;
     entity_id: sensor.shelly_power_meter_heating_pump_total_active_power
     icon: "mdi:flash"
     unit_of_measurement: "W"

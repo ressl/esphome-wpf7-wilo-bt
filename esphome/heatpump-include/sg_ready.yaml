@@ -12,7 +12,8 @@
 #   4 - Zwang      : mode Tagbetrieb, room setpoint = baseline + Boost 4
 #
 # The baseline is read from the WPM i when the first non-normal state is
-# requested and kept in flash (globals below) until "2 - Normal" restores it.
+# requested and committed together with the requested state in ESP-IDF NVS.
+# The restored globals below also support migration from previous firmware.
 # Changes other than "2 - Normal" are limited to one per 10 minutes.
 #
 
@@ -29,6 +30,13 @@ globals:
     type: int
     restore_value: true
     initial_value: '-1'
+
+binary_sensor:
+  - platform: template
+    name: "SG Ready Eingriff aktiv"
+    id: sg_control_active
+    entity_category: diagnostic
+    lambda: return sgInterventionActive();
 
 select:
   - platform: template

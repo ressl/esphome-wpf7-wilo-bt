@@ -21,22 +21,18 @@ static const espbt::ESPBTUUID RX_CREDITS_UUID = espbt::ESPBTUUID::from_raw(wilo_
 static const espbt::ESPBTUUID TX_CREDITS_UUID = espbt::ESPBTUUID::from_raw(wilo_protocol::WILO_TX_CREDITS_UUID);
 
 // Query groups verified against Wilo-Assistant 6.13.0 and live Stratos PICO
-static const std::array<uint16_t, 6> METADATA_BATCH_KEYS = {
+static const std::array<uint16_t, 3> METADATA_BATCH_KEYS = {
     wilo_protocol::KEY_DEVICE_NAME, wilo_protocol::KEY_PUMP_TYPE, wilo_protocol::KEY_PUMP_FAMILY,
-    wilo_protocol::KEY_MAX_HEAD,    wilo_protocol::KEY_MAX_FLOW,  wilo_protocol::KEY_PUMP_OPERATION_MODE,
 };
 
-static const std::array<uint16_t, 4> STATIC_SINGLE_KEYS = {
+static const std::array<uint16_t, 3> STATIC_SINGLE_KEYS = {
     wilo_protocol::KEY_SOFTWARE_VERSION,
     wilo_protocol::KEY_SERIAL_NUMBER,
     wilo_protocol::KEY_DEVICE_UUID,
-    wilo_protocol::KEY_ACTIVE_ALARMS,
 };
 
 // Polled periodically (0x06F5..0x06F7 return nested CBOR maps; 0x0C8B/0x060F/0x060A single GETs)
-static const std::array<uint16_t, 8> CONFIG_SINGLE_KEYS = {
-    wilo_protocol::KEY_CONTROL_MODE,
-    wilo_protocol::KEY_SETPOINT_NORM,
+static const std::array<uint16_t, 6> CONFIG_SINGLE_KEYS = {
     wilo_protocol::KEY_SETPOINT_MIN_MAP,
     wilo_protocol::KEY_SETPOINT_MAX_MAP,
     wilo_protocol::KEY_SETPOINT_SCALE_MAP,
@@ -70,7 +66,6 @@ static constexpr uint32_t FLOW_INIT_TIMEOUT_MS = 2000;
 static constexpr uint32_t BOOTSTRAP_TIMEOUT_MS = 2000;
 static constexpr uint32_t AUTH_TIMEOUT_MS = 10000;
 static constexpr uint32_t REQUEST_STALE_TIMEOUT_MS = 15000;
-static constexpr uint32_t REASSEMBLY_TIMEOUT_MS = 2000;
 static constexpr size_t MAX_OUTGOING_QUEUE_SIZE = 48;
 
 // Auth entity callbacks
@@ -131,7 +126,7 @@ const char *WiloBtComponent::state_to_string_(ProtocolState state) {
 }
 
 void WiloBtComponent::setup() {
-  this->reset_session_state_(true);
+  this->reset_session_state_();
   if (this->session_pin_number_ != nullptr) {
     this->session_pin_number_->publish_state(this->session_pin_);
   }
@@ -189,14 +184,11 @@ void WiloBtComponent::dump_config() {
 void WiloBtComponent::loop() {
   const uint32_t now = millis();
 
-  if (!this->rx_reassembly_buf_.empty() && (now - this->rx_reassembly_started_ms_) > REASSEMBLY_TIMEOUT_MS) {
-    ESP_LOGW(TAG, "Discarding incomplete Wilo frame (%u bytes)", static_cast<unsigned>(this->rx_reassembly_buf_.size()));
-    this->rx_reassembly_buf_.clear();
-  }
+  this->receiver_.expire(now);
 
   switch (this->protocol_state_) {
     case ProtocolState::WAIT_ENCRYPTION:
-      if (this->encryption_ready_ || (this->state_deadline_ms_ != 0 && now >= this->state_deadline_ms_)) {
+      if (this->encryption_ready_ || this->state_timer_.expired(now)) {
         if (!this->encryption_ready_) {
           ESP_LOGD(TAG, "Proceeding to GATT subscriptions after encryption wait timeout.");
         }
@@ -208,7 +200,7 @@ void WiloBtComponent::loop() {
           this->initial_credit_writes_completed_ >= wilo_protocol::WILO_INITIAL_RX_CREDIT_WRITES &&
           !this->rx_credit_in_flight_) {
         this->start_bootstrap_();
-      } else if (this->state_deadline_ms_ != 0 && now >= this->state_deadline_ms_) {
+      } else if (this->state_timer_.expired(now)) {
         if (!this->got_initial_tx_credits_) {
           ESP_LOGW(TAG, "No initial TX credit indication received; seeding %u fallback credits.",
                    wilo_protocol::WILO_FALLBACK_TX_CREDITS);
@@ -219,17 +211,17 @@ void WiloBtComponent::loop() {
       }
       break;
     case ProtocolState::BOOTSTRAP:
-      if (this->state_deadline_ms_ != 0 && now >= this->state_deadline_ms_) {
+      if (this->state_timer_.expired(now)) {
         ESP_LOGI(TAG, "Bootstrap complete (client_addr=0x%02X, max_frame=%u). Waiting for session PIN.",
                  this->client_addr_, this->max_frame_size_);
-        this->state_deadline_ms_ = 0;
+        this->state_timer_.clear();
         this->set_protocol_state_(ProtocolState::WAIT_PIN);
       }
       break;
     case ProtocolState::AUTHENTICATING:
-      if (this->state_deadline_ms_ != 0 && now >= this->state_deadline_ms_) {
+      if (this->state_timer_.expired(now)) {
         ESP_LOGW(TAG, "Session PIN authentication timed out. Check the PIN on the pump display and retry.");
-        this->state_deadline_ms_ = 0;
+        this->state_timer_.clear();
         this->set_protocol_state_(ProtocolState::WAIT_PIN);
       }
       break;
@@ -238,6 +230,7 @@ void WiloBtComponent::loop() {
   }
 
   this->process_rx_credit_queue_();
+  this->expire_measurements_(now);
   this->maybe_schedule_polls_();
   this->process_outgoing_queue_();
   this->expire_stale_requests_();
@@ -255,7 +248,7 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
       if (!client->check_addr(param->connect.remote_bda)) {
         return;
       }
-      this->reset_session_state_(true);
+      this->reset_session_state_();
       this->set_protocol_state_(ProtocolState::CONNECTING);
       this->encryption_ready_ = client->is_paired();
       if (!this->encryption_ready_) {
@@ -272,7 +265,7 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
       }
       if (param->open.status != ESP_GATT_OK && param->open.status != ESP_GATT_ALREADY_OPEN) {
         ESP_LOGW(TAG, "[%s] Connection open failed (status=%d).", client->address_str(), param->open.status);
-        this->reset_session_state_(true);
+        this->reset_session_state_();
       }
       break;
     }
@@ -295,7 +288,7 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
         this->start_subscriptions_();
       } else {
         this->set_protocol_state_(ProtocolState::WAIT_ENCRYPTION);
-        this->state_deadline_ms_ = millis() + ENCRYPTION_WAIT_TIMEOUT_MS;
+        this->state_timer_.arm(millis(), ENCRYPTION_WAIT_TIMEOUT_MS);
       }
       break;
     }
@@ -311,7 +304,7 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
             !this->encryption_ready_) {
           client->pair();
           this->set_protocol_state_(ProtocolState::WAIT_ENCRYPTION);
-          this->state_deadline_ms_ = millis() + ENCRYPTION_WAIT_TIMEOUT_MS;
+          this->state_timer_.arm(millis(), ENCRYPTION_WAIT_TIMEOUT_MS);
         }
         return;
       }
@@ -368,14 +361,14 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
         return;
       }
       ESP_LOGI(TAG, "[%s] Disconnected (reason=0x%02X).", client->address_str(), param->disconnect.reason);
-      this->reset_session_state_(true);
+      this->reset_session_state_();
       break;
     }
     case ESP_GATTC_CLOSE_EVT: {
       if (client->get_conn_id() != param->close.conn_id) {
         return;
       }
-      this->reset_session_state_(true);
+      this->reset_session_state_();
       break;
     }
     default:
@@ -441,9 +434,6 @@ void WiloBtComponent::command_pump_run(bool run) {
     return;
   }
   ESP_LOGI(TAG, "Command: Pump Run -> %s (0x0669=%u)", ONOFF(run), run ? 1 : 0);
-  if (this->pump_run_switch_ != nullptr) {
-    this->pump_run_switch_->publish_state(run);
-  }
   this->queue_raw_write(wilo_protocol::KEY_PUMP_OPERATION_MODE, wilo_protocol::encode_cbor_uint(run ? 1 : 0));
 }
 
@@ -454,9 +444,6 @@ void WiloBtComponent::command_night_setback(bool enabled) {
     return;
   }
   ESP_LOGI(TAG, "Command: Night Setback -> %s (0x025A=%u)", ONOFF(enabled), enabled ? 1 : 0);
-  if (this->night_setback_switch_ != nullptr) {
-    this->night_setback_switch_->publish_state(enabled);
-  }
   this->queue_raw_write(wilo_protocol::KEY_NIGHT_SETBACK, wilo_protocol::encode_cbor_uint(enabled ? 1 : 0));
 }
 
@@ -467,9 +454,6 @@ void WiloBtComponent::command_pressure_independent_valve(bool enabled) {
     return;
   }
   ESP_LOGI(TAG, "Command: Pressure Independent Valve -> %s (0x0191=%u)", ONOFF(enabled), enabled ? 1 : 0);
-  if (this->pressure_independent_valve_switch_ != nullptr) {
-    this->pressure_independent_valve_switch_->publish_state(enabled);
-  }
   this->queue_raw_write(wilo_protocol::KEY_PRESSURE_INDEPENDENT_VALVE,
                         wilo_protocol::encode_cbor_uint(enabled ? 1 : 0));
 }
@@ -481,15 +465,12 @@ void WiloBtComponent::command_air_venting(bool start) {
     return;
   }
   ESP_LOGI(TAG, "Command: Air Venting -> %s (0x0605=%u)", start ? "START" : "STOP", start ? 1 : 0);
-  if (this->air_venting_switch_ != nullptr) {
-    this->air_venting_switch_->publish_state(start);
-  }
   this->queue_raw_write(wilo_protocol::KEY_AIR_VENTING, wilo_protocol::encode_cbor_uint(start ? 1 : 0));
 }
 
 void WiloBtComponent::command_setpoint_meters(float meters) {
-  if (this->protocol_state_ != ProtocolState::READY) {
-    ESP_LOGW(TAG, "Ignoring setpoint=%.2f m: session not ready.", meters);
+  if (this->protocol_state_ != ProtocolState::READY || this->mode_change_.locked()) {
+    ESP_LOGW(TAG, "Ignoring setpoint=%.2f m: waiting for a confirmed control mode.", meters);
     this->publish_decoded_sensors_();
     return;
   }
@@ -503,7 +484,7 @@ void WiloBtComponent::command_setpoint_meters(float meters) {
     return;
   }
   const uint64_t mode = mode_val->unsigned_value;
-  if (mode != 8 && mode != 9 && mode != 10 && mode != 16 && mode != 17) {
+  if (!wilo_protocol::is_pressure_mode(mode)) {
     ESP_LOGW(TAG, "Setpoint in meters is only valid in dp-c/dp-v modes (current mode=%llu). Use setpoint_percent_control.",
              static_cast<unsigned long long>(mode));
     this->publish_decoded_sensors_();
@@ -517,60 +498,24 @@ void WiloBtComponent::command_setpoint_meters(float meters) {
     return;
   }
 
-  double actual_m = 0.0;
-  if (wilo_protocol::compute_physical_setpoint(raw_q14, mode, *scale_map, &actual_m) &&
-      this->setpoint_control_number_ != nullptr) {
-    // Snap to 0.1 m step so Home Assistant number box validation stays clean
-    const float snapped_m = std::round(static_cast<float>(actual_m) * 10.0f) / 10.0f;
-    this->setpoint_control_number_->publish_state(snapped_m);
-  }
   ESP_LOGI(TAG, "Command: Setpoint -> %.2f m (mode=%llu, 0x0079=%u)", meters, static_cast<unsigned long long>(mode),
            raw_q14);
   this->queue_raw_write(wilo_protocol::KEY_SETPOINT_NORM, wilo_protocol::encode_cbor_uint(raw_q14));
 }
 
 void WiloBtComponent::command_setpoint_percent(float percent) {
-  if (this->protocol_state_ != ProtocolState::READY) {
-    ESP_LOGW(TAG, "Ignoring setpoint=%.1f%%: session not ready.", percent);
-    this->publish_decoded_sensors_();
+  if (this->protocol_state_ != ProtocolState::READY || this->mode_change_.locked()) {
+    ESP_LOGW(TAG, "Ignoring setpoint=%.1f%%: waiting for a confirmed control mode.", percent);
     return;
   }
-  const auto *mode_val = this->find_cached_value_(wilo_protocol::KEY_CONTROL_MODE);
+  const auto *mode = this->find_cached_value_(wilo_protocol::KEY_CONTROL_MODE);
   const auto *min_map = this->find_cached_value_(wilo_protocol::KEY_SETPOINT_MIN_MAP);
   const auto *max_map = this->find_cached_value_(wilo_protocol::KEY_SETPOINT_MAX_MAP);
-
-  double min_q14 = 0.0;
-  double max_q14 = 16384.0;
-  if (mode_val != nullptr && mode_val->type == wilo_protocol::CborValue::Type::UNSIGNED) {
-    const uint64_t mode = mode_val->unsigned_value;
-    if (mode == 40) {
-      ESP_LOGW(TAG, "Dynamic Adapt mode has no manual setpoint; ignoring setpoint=%.1f%%.", percent);
-      this->publish_decoded_sensors_();
-      return;
-    }
-    if (min_map != nullptr) {
-      if (const auto *e = min_map->find_uint_key(mode); e != nullptr) {
-        double v = 0.0;
-        if (e->as_number(&v) && v >= 0.0 && v <= 16384.0) {
-          min_q14 = v;
-        }
-      }
-    }
-    if (max_map != nullptr) {
-      if (const auto *e = max_map->find_uint_key(mode); e != nullptr) {
-        double v = 0.0;
-        if (e->as_number(&v) && v >= min_q14 && v <= 16384.0) {
-          max_q14 = v;
-        }
-      }
-    }
-  }
-
-  const double raw_f = std::round((static_cast<double>(std::clamp(percent, 0.0f, 100.0f)) / 100.0) * 16384.0);
-  const auto raw_q14 = static_cast<uint16_t>(std::clamp(raw_f, min_q14, max_q14));
-  if (this->setpoint_percent_control_number_ != nullptr) {
-    const float snapped_pct = std::round(static_cast<float>(wilo_protocol::decode_setpoint_percent(raw_q14)));
-    this->setpoint_percent_control_number_->publish_state(snapped_pct);
+  uint16_t raw_q14 = 0;
+  if (mode == nullptr || mode->type != wilo_protocol::CborValue::Type::UNSIGNED ||
+      !wilo_protocol::encode_percent_setpoint(percent, mode->unsigned_value, min_map, max_map, &raw_q14)) {
+    ESP_LOGW(TAG, "No manual setpoint or missing limits for the current mode, ignoring %.1f%%.", percent);
+    return;
   }
   ESP_LOGI(TAG, "Command: Setpoint Percent -> %.1f%% (0x0079=%u)", percent, raw_q14);
   this->queue_raw_write(wilo_protocol::KEY_SETPOINT_NORM, wilo_protocol::encode_cbor_uint(raw_q14));
@@ -589,9 +534,6 @@ void WiloBtComponent::command_control_mode(const std::string &mode_name) {
     return;
   }
   ESP_LOGI(TAG, "Command: Control Mode -> '%s' (0x0001=%u)", mode_name.c_str(), mode_id);
-  if (this->control_mode_select_ != nullptr) {
-    this->control_mode_select_->publish_state(mode_name);
-  }
   this->queue_raw_write(wilo_protocol::KEY_CONTROL_MODE, wilo_protocol::encode_cbor_uint(mode_id));
 }
 
@@ -619,6 +561,30 @@ void WiloBtComponent::queue_raw_write(uint16_t key, const std::vector<uint8_t> &
     return;
   }
   OutgoingFrame frame;
+  if (key == wilo_protocol::KEY_SETPOINT_NORM) {
+    const auto *mode = this->find_cached_value_(wilo_protocol::KEY_CONTROL_MODE);
+    wilo_protocol::CborValue raw;
+    if (mode == nullptr || mode->type != wilo_protocol::CborValue::Type::UNSIGNED ||
+        !wilo_protocol::has_manual_setpoint(mode->unsigned_value) ||
+        !wilo_protocol::decode_cbor(cbor_payload.data(), cbor_payload.size(), &raw) ||
+        raw.type != wilo_protocol::CborValue::Type::UNSIGNED || raw.unsigned_value > 16384) {
+      ESP_LOGW(TAG, "Ignoring invalid setpoint or unconfirmed control mode.");
+      return;
+    }
+    frame.setpoint = {static_cast<uint16_t>(mode->unsigned_value), static_cast<uint16_t>(raw.unsigned_value)};
+    ++this->setpoint_writes_;
+    this->publish_decoded_sensors_();
+  }
+  if (key == wilo_protocol::KEY_CONTROL_MODE) {
+    wilo_protocol::CborValue target;
+    if (!wilo_protocol::decode_cbor(cbor_payload.data(), cbor_payload.size(), &target) ||
+        target.type != wilo_protocol::CborValue::Type::UNSIGNED || target.unsigned_value > 255) {
+      ESP_LOGW(TAG, "Ignoring invalid control mode.");
+      return;
+    }
+    this->mode_change_.begin(static_cast<int>(target.unsigned_value));
+    this->publish_decoded_sensors_();
+  }
   frame.message_id = this->next_message_id_++;
   frame.query_keys = {key};
   frame.bucket = RequestBucket::STATIC_DATA;
@@ -626,8 +592,8 @@ void WiloBtComponent::queue_raw_write(uint16_t key, const std::vector<uint8_t> &
   frame.track_response = true;
   frame.min_delay_ms = 150;
   frame.payload = wilo_protocol::build_write_frame(frame.message_id, key, cbor_payload, this->client_addr_, coap_code);
-  // Prioritize user control writes ahead of queued background telemetry polls
-  this->outgoing_frames_.push_front(std::move(frame));
+  frame.priority = wilo_protocol::Priority::WRITE;
+  wilo_protocol::enqueue(this->outgoing_frames_, std::move(frame));
 }
 
 void WiloBtComponent::queue_write_readback_(uint16_t key) {
@@ -635,9 +601,9 @@ void WiloBtComponent::queue_write_readback_(uint16_t key) {
     case wilo_protocol::KEY_CONTROL_MODE:
       this->queue_query_({wilo_protocol::KEY_CONTROL_MODE}, RequestBucket::LIVE_DATA, true);
       this->queue_query_({wilo_protocol::KEY_SETPOINT_NORM}, RequestBucket::LIVE_DATA, true);
-      this->queue_query_({wilo_protocol::KEY_SETPOINT_MIN_MAP}, RequestBucket::STATIC_DATA, false);
-      this->queue_query_({wilo_protocol::KEY_SETPOINT_MAX_MAP}, RequestBucket::STATIC_DATA, false);
-      this->queue_query_({wilo_protocol::KEY_SETPOINT_SCALE_MAP}, RequestBucket::STATIC_DATA, false);
+      this->queue_query_({wilo_protocol::KEY_SETPOINT_MIN_MAP}, RequestBucket::STATIC_DATA, true);
+      this->queue_query_({wilo_protocol::KEY_SETPOINT_MAX_MAP}, RequestBucket::STATIC_DATA, true);
+      this->queue_query_({wilo_protocol::KEY_SETPOINT_SCALE_MAP}, RequestBucket::STATIC_DATA, true);
       break;
     case wilo_protocol::KEY_AIR_VENTING:
       this->queue_query_({wilo_protocol::KEY_AIR_VENTING_STATUS}, RequestBucket::STATIC_DATA, true);
@@ -655,7 +621,32 @@ void WiloBtComponent::queue_write_readback_(uint16_t key) {
   }
 }
 
-void WiloBtComponent::reset_session_state_(bool keep_cached_values) {
+void WiloBtComponent::reset_mode_inputs_() {
+  // Fence out every read sent before the most recent acknowledgement.
+  const uint32_t fence = ++this->request_sequence_;
+  this->live_values_.invalidate(wilo_protocol::KEY_CONTROL_MODE, fence);
+  this->live_values_.invalidate(wilo_protocol::KEY_SETPOINT_NORM, fence);
+  this->static_values_.invalidate(wilo_protocol::KEY_SETPOINT_MIN_MAP, fence);
+  this->static_values_.invalidate(wilo_protocol::KEY_SETPOINT_MAX_MAP, fence);
+  this->static_values_.invalidate(wilo_protocol::KEY_SETPOINT_SCALE_MAP, fence);
+  this->publish_decoded_sensors_();
+}
+
+void WiloBtComponent::finish_write_(uint16_t key, bool acknowledged) {
+  if (key == wilo_protocol::KEY_CONTROL_MODE) {
+    if (!this->mode_change_.finish(acknowledged, millis(), REQUEST_STALE_TIMEOUT_MS)) return;
+    this->reset_mode_inputs_();
+  }
+  if (key == wilo_protocol::KEY_SETPOINT_NORM && this->setpoint_writes_ > 0) {
+    if (--this->setpoint_writes_ != 0) return;
+    this->live_values_.invalidate(key, ++this->request_sequence_);
+    this->publish_decoded_sensors_();
+  }
+  // A timeout leaves the pump state uncertain. Query it, never replay a write.
+  this->queue_write_readback_(key);
+}
+
+void WiloBtComponent::reset_session_state_() {
   this->protocol_state_ = ProtocolState::DISCONNECTED;
   this->tx_data_handle_ = 0;
   this->rx_data_handle_ = 0;
@@ -677,21 +668,25 @@ void WiloBtComponent::reset_session_state_(bool keep_cached_values) {
   this->auto_auth_attempted_ = false;
   this->static_poll_done_ = false;
   this->air_venting_active_ = false;
-  this->state_deadline_ms_ = 0;
-  this->next_tx_at_ms_ = 0;
-  this->next_live_poll_ms_ = 0;
-  this->next_config_poll_ms_ = 0;
-  this->rx_reassembly_started_ms_ = 0;
-  this->rx_reassembly_buf_.clear();
+  this->state_timer_.clear();
+  this->tx_timer_.clear();
+  this->live_timer_.clear();
+  this->config_timer_.clear();
+  this->expiry_timer_.clear();
+  this->receiver_.clear();
   this->outgoing_frames_.clear();
   this->pending_requests_.clear();
-  if (!keep_cached_values) {
-    this->static_values_.clear();
-    this->live_values_.clear();
-    this->active_failure_ids_.clear();
-    this->failure_details_.clear();
-  }
+  this->request_sequence_ = 0;
+  this->setpoint_writes_ = 0;
+  this->mode_change_ = {};
+  this->static_values_.clear();
+  this->live_values_.clear();
+  this->active_failure_ids_.clear();
+  this->failure_details_.clear();
   this->publish_status_entities_();
+  this->publish_decoded_sensors_();
+  this->publish_alarm_entities_();
+  this->publish_raw_json_();
 }
 
 void WiloBtComponent::set_protocol_state_(ProtocolState state) {
@@ -752,7 +747,7 @@ bool WiloBtComponent::discover_characteristics_() {
 }
 
 void WiloBtComponent::start_subscriptions_() {
-  this->state_deadline_ms_ = 0;
+  this->state_timer_.clear();
   this->set_protocol_state_(ProtocolState::SUBSCRIBING_NOTIFY);
   const esp_err_t err = this->parent()->register_for_notify(this->rx_data_handle_);
   if (err != ESP_OK) {
@@ -767,7 +762,7 @@ void WiloBtComponent::begin_flow_init_() {
   this->initial_credit_writes_completed_ = 0;
   this->got_initial_tx_credits_ = false;
   this->tx_credits_ = 0;
-  this->state_deadline_ms_ = millis() + FLOW_INIT_TIMEOUT_MS;
+  this->state_timer_.arm(millis(), FLOW_INIT_TIMEOUT_MS);
   this->queue_rx_credit_grant_(1);
   this->process_rx_credit_queue_();
 }
@@ -776,7 +771,7 @@ void WiloBtComponent::start_bootstrap_() {
   this->outgoing_frames_.clear();
   this->pending_requests_.clear();
   this->set_protocol_state_(ProtocolState::BOOTSTRAP);
-  this->state_deadline_ms_ = millis() + BOOTSTRAP_TIMEOUT_MS;
+  this->state_timer_.arm(millis(), BOOTSTRAP_TIMEOUT_MS);
 
   this->queue_envelope_frame_(wilo_protocol::build_bootstrap_mtu_req(), 25);
   this->queue_envelope_frame_(wilo_protocol::build_bootstrap_flags_req(), 25);
@@ -806,11 +801,8 @@ void WiloBtComponent::queue_query_(const std::vector<uint16_t> &keys, RequestBuc
   frame.track_response = true;
   frame.min_delay_ms = 120;
   frame.payload = wilo_protocol::build_query_frame(frame.message_id, keys, this->client_addr_);
-  if (high_priority) {
-    this->outgoing_frames_.push_front(std::move(frame));
-  } else {
-    this->outgoing_frames_.push_back(std::move(frame));
-  }
+  if (high_priority) frame.priority = wilo_protocol::Priority::READBACK;
+  wilo_protocol::enqueue(this->outgoing_frames_, std::move(frame));
 }
 
 void WiloBtComponent::queue_failure_detail_read_(uint64_t failure_id) {
@@ -867,18 +859,18 @@ void WiloBtComponent::maybe_schedule_polls_() {
       this->queue_query_({key}, RequestBucket::STATIC_DATA);
     }
     this->static_poll_done_ = true;
-    this->next_config_poll_ms_ = now;
-    this->next_live_poll_ms_ = now;
+    this->config_timer_.arm(now, 0);
+    this->live_timer_.arm(now, 0);
   }
 
-  if (now >= this->next_config_poll_ms_) {
+  if (this->config_timer_.expired(now)) {
     for (uint16_t key : CONFIG_SINGLE_KEYS) {
       this->queue_query_({key}, RequestBucket::STATIC_DATA);
     }
-    this->next_config_poll_ms_ = now + this->config_poll_interval_ms_;
+    this->config_timer_.arm(now, this->config_poll_interval_ms_);
   }
 
-  if (now >= this->next_live_poll_ms_) {
+  if (this->live_timer_.expired(now)) {
     // Only schedule a new live round if the queue isn't already backed up
     if (this->outgoing_frames_.size() <= 16) {
       this->queue_query_(std::vector<uint16_t>(LIVE_BATCH_KEYS.begin(), LIVE_BATCH_KEYS.end()),
@@ -893,7 +885,7 @@ void WiloBtComponent::maybe_schedule_polls_() {
         this->queue_query_({wilo_protocol::KEY_AIR_VENTING_REMAINING}, RequestBucket::STATIC_DATA);
       }
     }
-    this->next_live_poll_ms_ = now + this->update_interval_ms_;
+    this->live_timer_.arm(now, this->update_interval_ms_);
   }
 }
 
@@ -908,16 +900,33 @@ void WiloBtComponent::process_outgoing_queue_() {
     return;
   }
   const uint32_t now = millis();
-  if (now < this->next_tx_at_ms_) {
+  if (this->tx_timer_.waiting(now)) {
     return;
   }
 
+  // Keep writes serialized even when responses are delayed. A late ACK
+  // must never confirm a different, more recent control command.
+  if (this->outgoing_frames_.front().kind == RequestKind::WRITE) {
+    for (const auto &entry : this->pending_requests_)
+      if (entry.second.kind == RequestKind::WRITE) return;
+  }
   OutgoingFrame frame = std::move(this->outgoing_frames_.front());
   this->outgoing_frames_.pop_front();
 
+  // Check again at transmission. A newer external mode or a dropped
+  // connection can invalidate the units while the frame waits for credits.
+  if (frame.kind == RequestKind::WRITE && frame.query_keys.front() == wilo_protocol::KEY_SETPOINT_NORM &&
+      !frame.setpoint.applicable(this->live_values_.find(wilo_protocol::KEY_CONTROL_MODE),
+                                 this->static_values_.find(wilo_protocol::KEY_SETPOINT_MIN_MAP),
+                                 this->static_values_.find(wilo_protocol::KEY_SETPOINT_MAX_MAP))) {
+    ESP_LOGW(TAG, "Discarding queued setpoint after control mode or limits changed.");
+    this->finish_write_(wilo_protocol::KEY_SETPOINT_NORM, false);
+    return;
+  }
+
   if (!this->send_tx_data_(frame.payload)) {
     this->outgoing_frames_.push_front(std::move(frame));
-    this->next_tx_at_ms_ = now + 200;
+    this->tx_timer_.arm(now, 200);
     return;
   }
 
@@ -929,15 +938,16 @@ void WiloBtComponent::process_outgoing_queue_() {
 
   if (frame.track_response) {
     this->pending_requests_[frame.message_id] =
-        PendingRequest{std::move(frame.query_keys), frame.bucket, frame.kind, frame.failure_id, now};
+        PendingRequest{std::move(frame.query_keys), frame.bucket, frame.kind, frame.failure_id, now,
+                       ++this->request_sequence_};
   } else if (frame.is_auth_frame) {
     this->set_protocol_state_(ProtocolState::AUTHENTICATING);
-    this->state_deadline_ms_ = now + AUTH_TIMEOUT_MS;
+    this->state_timer_.arm(now, AUTH_TIMEOUT_MS);
   } else if (frame.is_pin_request && this->protocol_state_ == ProtocolState::BOOTSTRAP) {
-    this->state_deadline_ms_ = now + BOOTSTRAP_TIMEOUT_MS;
+    this->state_timer_.arm(now, BOOTSTRAP_TIMEOUT_MS);
   }
 
-  this->next_tx_at_ms_ = now + frame.min_delay_ms;
+  this->tx_timer_.arm(now, frame.min_delay_ms);
 }
 
 void WiloBtComponent::queue_rx_credit_grant_(uint8_t count) {
@@ -962,8 +972,12 @@ void WiloBtComponent::process_rx_credit_queue_() {
 void WiloBtComponent::expire_stale_requests_() {
   const uint32_t now = millis();
   for (auto it = this->pending_requests_.begin(); it != this->pending_requests_.end();) {
-    if ((now - it->second.sent_at_ms) > REQUEST_STALE_TIMEOUT_MS) {
-      if (this->debug_protocol_) {
+    if ((now - it->second.sent_at_ms) >= REQUEST_STALE_TIMEOUT_MS) {
+      const auto &pending = it->second;
+      if (pending.kind == RequestKind::WRITE && !pending.query_keys.empty()) {
+        ESP_LOGW(TAG, "No acknowledgement for write to 0x%04X. Requesting readback.", pending.query_keys.front());
+        this->finish_write_(pending.query_keys.front(), false);
+      } else if (this->debug_protocol_) {
         ESP_LOGW(TAG, "Expiring unanswered CoAP request mid=0x%04X", it->first);
       }
       it = this->pending_requests_.erase(it);
@@ -1005,43 +1019,12 @@ void WiloBtComponent::handle_notify_chunk_(const uint8_t *data, size_t len) {
     ESP_LOGD(TAG, "RX notify (%u B): %s", static_cast<unsigned>(len), wilo_protocol::bytes_to_hex(data, len).c_str());
   }
 
-  // Fast path: standalone complete Wilo envelope when reassembly buffer is empty
-  if (this->rx_reassembly_buf_.empty()) {
-    if (len >= 4) {
-      const uint16_t declared = static_cast<uint16_t>(data[2]) | (static_cast<uint16_t>(data[3]) << 8);
-      if (len == static_cast<size_t>(4) + declared) {
-        wilo_protocol::WiloEnvelope env;
-        if (wilo_protocol::parse_wilo_envelope(data, len, &env)) {
-          this->process_complete_envelope_(env);
-        }
-        return;
-      }
-      if (len < static_cast<size_t>(4) + declared && declared <= 1024) {
-        this->rx_reassembly_buf_.assign(data, data + len);
-        this->rx_reassembly_started_ms_ = millis();
-        return;
-      }
-    }
-    return;
-  }
-
-  // Continuation chunk
-  this->rx_reassembly_buf_.insert(this->rx_reassembly_buf_.end(), data, data + len);
-  if (this->rx_reassembly_buf_.size() >= 4) {
-    const uint16_t declared =
-        static_cast<uint16_t>(this->rx_reassembly_buf_[2]) | (static_cast<uint16_t>(this->rx_reassembly_buf_[3]) << 8);
-    if (this->rx_reassembly_buf_.size() >= static_cast<size_t>(4) + declared) {
-      wilo_protocol::WiloEnvelope env;
-      if (wilo_protocol::parse_wilo_envelope(this->rx_reassembly_buf_.data(), this->rx_reassembly_buf_.size(), &env)) {
-        this->rx_reassembly_buf_.clear();
-        this->process_complete_envelope_(env);
-      } else {
-        this->rx_reassembly_buf_.clear();
-      }
-    } else if (this->rx_reassembly_buf_.size() > 1028) {
-      this->rx_reassembly_buf_.clear();
-    }
-  }
+  wilo_protocol::WiloEnvelope env;
+  const auto result = this->receiver_.feed(data, len, millis(), &env);
+  if (result == wilo_protocol::NotificationReceiver::Result::COMPLETE)
+    this->process_complete_envelope_(env);
+  else if (result == wilo_protocol::NotificationReceiver::Result::INVALID)
+    ESP_LOGW(TAG, "Discarding inconsistent Wilo notification.");
 }
 
 void WiloBtComponent::process_complete_envelope_(const wilo_protocol::WiloEnvelope &env) {
@@ -1062,19 +1045,19 @@ void WiloBtComponent::process_complete_envelope_(const wilo_protocol::WiloEnvelo
       case wilo_protocol::BootstrapReply::Kind::PIN_REQUIRED:
         ESP_LOGI(TAG, "Pump is displaying a 4-digit session PIN (status=0x%02X). Enter it in HA and press Authenticate.",
                  reply.value8);
-        this->state_deadline_ms_ = 0;
+        this->state_timer_.clear();
         if (this->protocol_state_ == ProtocolState::BOOTSTRAP || this->protocol_state_ == ProtocolState::AUTHENTICATING) {
           this->set_protocol_state_(ProtocolState::WAIT_PIN);
         }
         break;
       case wilo_protocol::BootstrapReply::Kind::AUTH_SUCCESS:
         ESP_LOGI(TAG, "Session authenticated! Starting telemetry polling.");
-        this->state_deadline_ms_ = 0;
+        this->state_timer_.clear();
         this->set_protocol_state_(ProtocolState::READY);
         break;
       case wilo_protocol::BootstrapReply::Kind::AUTH_ERROR:
         ESP_LOGW(TAG, "Pump rejected session PIN (code=0x%02X). Check PIN and retry.", reply.value8);
-        this->state_deadline_ms_ = 0;
+        this->state_timer_.clear();
         this->set_protocol_state_(ProtocolState::WAIT_PIN);
         break;
       case wilo_protocol::BootstrapReply::Kind::UNKNOWN:
@@ -1097,52 +1080,33 @@ void WiloBtComponent::process_complete_envelope_(const wilo_protocol::WiloEnvelo
 
   auto pending_it = this->pending_requests_.find(coap.message_id);
 
-  if (!coap.is_success()) {
-    if (pending_it != this->pending_requests_.end() && pending_it->second.kind == RequestKind::WRITE &&
-        !pending_it->second.query_keys.empty()) {
-      ESP_LOGW(TAG, "CoAP write to 0x%04X rejected (%u.%02u, mid=0x%04X)", pending_it->second.query_keys.front(),
-               coap.code_class(), coap.code_detail(), coap.message_id);
-      this->pending_requests_.erase(pending_it);
-      // Restore UI entities to cached true pump state
-      this->publish_decoded_sensors_();
-    } else {
-      ESP_LOGD(TAG, "CoAP non-2xx response %u.%02u for mid=0x%04X uri=%s", coap.code_class(), coap.code_detail(),
-               coap.message_id, coap.uri_path.c_str());
-      if (pending_it != this->pending_requests_.end()) {
-        this->pending_requests_.erase(pending_it);
-      }
-    }
-    return;
-  }
-
-  // Handle write acknowledgement (typically 2.04 Changed with empty payload)
-  if (pending_it != this->pending_requests_.end() && pending_it->second.kind == RequestKind::WRITE) {
-    const uint16_t key = pending_it->second.query_keys.empty() ? 0 : pending_it->second.query_keys.front();
-    ESP_LOGI(TAG, "CoAP write to 0x%04X succeeded (%u.%02u, mid=0x%04X).", key, coap.code_class(), coap.code_detail(),
-             coap.message_id);
+  if (pending_it == this->pending_requests_.end()) return;
+  const auto &keys = pending_it->second.query_keys;
+  // The two-byte CoAP token echoes the requested key (F000 for batch reads).
+  // An empty ACK or unrelated response cannot settle a pending command.
+  if (keys.empty() || !coap.answers(keys.size() == 1 ? keys.front() : wilo_protocol::WILO_BATCH_KEY)) return;
+  if (pending_it->second.kind == RequestKind::WRITE) {
+    const uint16_t key = pending_it->second.query_keys.front();
     this->pending_requests_.erase(pending_it);
-    if (key != 0) {
-      this->queue_write_readback_(key);
+    if (coap.is_success()) {
+      ESP_LOGD(TAG, "Write to 0x%04X acknowledged. Requesting readback.", key);
+    } else {
+      ESP_LOGW(TAG, "CoAP write to 0x%04X rejected (%u.%02u, mid=0x%04X)", key,
+               coap.code_class(), coap.code_detail(), coap.message_id);
     }
-    return;
-  }
-
-  if (coap.payload.empty()) {
-    if (pending_it != this->pending_requests_.end()) {
-      this->pending_requests_.erase(pending_it);
-    }
+    this->finish_write_(key, coap.is_success());
     return;
   }
 
   wilo_protocol::CborValue decoded;
-  if (!wilo_protocol::decode_cbor(coap.payload.data(), coap.payload.size(), &decoded)) {
-    ESP_LOGW(TAG, "Failed to decode CBOR payload for mid=0x%04X.", coap.message_id);
-    if (pending_it != this->pending_requests_.end()) {
-      this->pending_requests_.erase(pending_it);
-    }
+  if (!coap.is_success() || coap.payload.empty() ||
+      !wilo_protocol::decode_cbor(coap.payload.data(), coap.payload.size(), &decoded)) {
+    ESP_LOGD(TAG, "No usable value for CoAP request mid=0x%04X", coap.message_id);
+    if (pending_it->second.kind == RequestKind::QUERY)
+      this->store_response_(pending_it->second, wilo_protocol::CborValue{});
+    this->pending_requests_.erase(pending_it);
     return;
   }
-
   this->process_query_response_(coap.message_id, decoded);
 }
 
@@ -1158,6 +1122,7 @@ void WiloBtComponent::process_query_response_(uint16_t message_id, const wilo_pr
   if (it->second.kind == RequestKind::FAILURE_DETAIL) {
     const uint64_t failure_id = it->second.failure_id;
     this->pending_requests_.erase(it);
+    if (this->active_failure_ids_.count(failure_id) == 0) return;  // cleared before its detail arrived
     wilo_protocol::FailureDetail detail;
     if (wilo_protocol::parse_failure_detail(value, &detail)) {
       this->failure_details_[failure_id] = detail;
@@ -1171,38 +1136,63 @@ void WiloBtComponent::process_query_response_(uint16_t message_id, const wilo_pr
     return;
   }
 
-  const RequestBucket bucket = it->second.bucket;
-  const std::vector<uint16_t> query_keys = std::move(it->second.query_keys);
+  PendingRequest query = std::move(it->second);
   this->pending_requests_.erase(it);
+  this->store_response_(query, value);
+}
 
-  this->store_values_in_bucket_(bucket, query_keys, value);
-  if (query_keys.size() == 1 && query_keys.front() == wilo_protocol::KEY_ACTIVE_ALARMS) {
-    this->handle_active_alarms_list_(value);
+void WiloBtComponent::store_response_(const PendingRequest &query, const wilo_protocol::CborValue &value) {
+  const auto &keys = query.query_keys;
+  if (keys.empty()) return;
+  const auto key = keys.front();
+  const bool live = query.bucket == RequestBucket::LIVE_DATA;
+  auto &cache = live ? this->live_values_ : this->static_values_;
+  const bool periodic = live ||
+      std::find(CONFIG_SINGLE_KEYS.begin(), CONFIG_SINGLE_KEYS.end(), key) != CONFIG_SINGLE_KEYS.end();
+
+  const auto *previous = this->live_values_.find(wilo_protocol::KEY_CONTROL_MODE);
+  const bool knew_mode = previous != nullptr && previous->type == wilo_protocol::CborValue::Type::UNSIGNED;
+  const uint64_t old_mode = knew_mode ? previous->unsigned_value : 0;
+  if (!cache.update(keys, value, query.sequence, millis(), periodic)) return;
+  if (keys.size() == 1 && key == wilo_protocol::KEY_CONTROL_MODE) {
+    const auto *mode = cache.find(key);
+    if (mode != nullptr && mode->type == wilo_protocol::CborValue::Type::UNSIGNED) {
+      this->mode_change_.observe(mode->unsigned_value);
+      // An external mode change also changes the unit of the normalized setpoint.
+      if (!knew_mode || old_mode != mode->unsigned_value)
+        this->live_values_.invalidate(wilo_protocol::KEY_SETPOINT_NORM, query.sequence);
+    } else {
+      this->live_values_.invalidate(wilo_protocol::KEY_SETPOINT_NORM, query.sequence);
+    }
+  }
+  if (keys.size() == 1 && key == wilo_protocol::KEY_ACTIVE_ALARMS) {
+    if (const auto *alarms = cache.find(key)) this->handle_active_alarms_list_(*alarms);
+    this->publish_alarm_entities_();
   }
   this->publish_decoded_sensors_();
-  this->publish_alarm_entities_();
   this->publish_raw_json_();
 }
 
-void WiloBtComponent::store_values_in_bucket_(RequestBucket bucket, const std::vector<uint16_t> &query_keys,
-                                              const wilo_protocol::CborValue &value) {
-  auto &target = bucket == RequestBucket::LIVE_DATA ? this->live_values_ : this->static_values_;
-
-  if (query_keys.size() > 1 && value.type == wilo_protocol::CborValue::Type::MAP) {
-    bool stored_any = false;
-    for (const auto &entry : value.map_values) {
-      if (entry.first.type == wilo_protocol::CborValue::Type::UNSIGNED) {
-        target[static_cast<uint16_t>(entry.first.unsigned_value)] = entry.second;
-        stored_any = true;
-      }
-    }
-    if (stored_any) {
-      return;
-    }
+void WiloBtComponent::expire_measurements_(uint32_t now) {
+  if (this->protocol_state_ != ProtocolState::READY || this->expiry_timer_.waiting(now)) return;
+  this->expiry_timer_.arm(now, 1000);
+  if (this->mode_change_.confirmation.expired(now)) {
+    ESP_LOGW(TAG, "Control mode change not confirmed. Reading the current settings again.");
+    this->mode_change_.confirmation.clear();
+    this->reset_mode_inputs_();
+    this->queue_write_readback_(wilo_protocol::KEY_CONTROL_MODE);
   }
-
-  if (query_keys.size() == 1) {
-    target[query_keys.front()] = value;
+  // Only a reply for a key refreshes its age. Unrelated responses and a
+  // connected but silent device must not keep old process values alive.
+  const auto ttl = [](uint32_t interval) {
+    return std::max<uint32_t>(REQUEST_STALE_TIMEOUT_MS, std::min<uint32_t>(interval, UINT32_MAX / 3U) * 3U);
+  };
+  const bool live_expired = this->live_values_.expire(now, ttl(this->update_interval_ms_));
+  const bool config_expired = this->static_values_.expire(now, ttl(this->config_poll_interval_ms_));
+  if (live_expired || config_expired) {
+    this->publish_decoded_sensors_();
+    if (config_expired) this->publish_alarm_entities_();
+    this->publish_raw_json_();
   }
 }
 
@@ -1237,15 +1227,11 @@ void WiloBtComponent::handle_active_alarms_list_(const wilo_protocol::CborValue 
 }
 
 const wilo_protocol::CborValue *WiloBtComponent::find_cached_value_(uint16_t key) const {
-  auto it_live = this->live_values_.find(key);
-  if (it_live != this->live_values_.end()) {
-    return &it_live->second;
-  }
-  auto it_static = this->static_values_.find(key);
-  if (it_static != this->static_values_.end()) {
-    return &it_static->second;
-  }
-  return nullptr;
+  if (key == wilo_protocol::KEY_CONTROL_MODE && this->mode_change_.locked()) return nullptr;
+  if (key == wilo_protocol::KEY_SETPOINT_NORM && (this->mode_change_.locked() || this->setpoint_writes_ != 0))
+    return nullptr;
+  if (const auto *value = this->live_values_.find(key)) return value;
+  return this->static_values_.find(key);
 }
 
 void WiloBtComponent::publish_decoded_sensors_() {
@@ -1277,80 +1263,38 @@ void WiloBtComponent::publish_decoded_sensors_() {
     }
   }
 
-  // Live numeric telemetry (skipping Wilo 0xFFFFFFFF invalid sentinel)
-  if (this->flow_rate_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_ACTUAL_FLOW);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->flow_rate_sensor_->publish_state(static_cast<float>(wilo_protocol::decode_biased_u32_q10(v->unsigned_value)));
-    }
-  }
-  if (this->differential_pressure_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_ACTUAL_HEAD);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->differential_pressure_sensor_->publish_state(
-          static_cast<float>(wilo_protocol::decode_u16_q10(v->unsigned_value)));
-    }
-  }
-  if (this->medium_temperature_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_MEDIUM_TEMP);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED) {
-      double temp_c = 0.0;
-      if (wilo_protocol::decode_medium_temp_c(v->unsigned_value, &temp_c)) {
-        this->medium_temperature_sensor_->publish_state(static_cast<float>(temp_c));
-      }
-    }
-  }
-  if (this->power_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_ELECTRICAL_POWER);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->power_sensor_->publish_state(static_cast<float>(wilo_protocol::decode_power_watts(v->unsigned_value)));
-    }
-  }
-  if (this->energy_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_ELECTRICAL_ENERGY);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->energy_sensor_->publish_state(static_cast<float>(wilo_protocol::decode_energy_kwh(v->unsigned_value)));
-    }
-  }
-  if (this->speed_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_MOTOR_SPEED);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->speed_sensor_->publish_state(static_cast<float>(wilo_protocol::decode_biased_u16_q1(v->unsigned_value)));
-    }
-  }
-  if (this->operating_hours_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_OPERATING_SECONDS);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->operating_hours_sensor_->publish_state(
-          static_cast<float>(wilo_protocol::decode_operating_hours(v->unsigned_value)));
-    }
-  }
-  if (this->max_head_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_MAX_HEAD);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->max_head_sensor_->publish_state(static_cast<float>(wilo_protocol::decode_biased_u32_q10(v->unsigned_value)));
-    }
-  }
-  if (this->max_flow_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_MAX_FLOW);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->max_flow_sensor_->publish_state(static_cast<float>(wilo_protocol::decode_biased_u32_q10(v->unsigned_value)));
-    }
-  }
-  if (this->pump_status_code_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_INSTALLATION_TYPE);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED) {
-      this->pump_status_code_sensor_->publish_state(static_cast<float>(v->unsigned_value));
-    }
-  }
+  // Never re-publish an old measurement merely because a different
+  // register was read. Publish NaN once on loss and accept the first finite
+  // reading after that, even if it equals the value before the loss.
+  const auto publish_value = [](auto *entity, float value) {
+    if (entity == nullptr) return;
+    if (!entity->has_state() || std::isfinite(entity->state) != std::isfinite(value) ||
+        (std::isfinite(value) && entity->state != value))
+      entity->publish_state(value);
+  };
+  const auto publish_raw = [&](sensor::Sensor *sensor, uint16_t key, auto decode) {
+    if (sensor == nullptr) return;
+    const auto *v = find_val(key);
+    const bool available = v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
+                           v->unsigned_value < wilo_protocol::WILO_INVALID_U32;
+    publish_value(sensor, available ? static_cast<float>(decode(v->unsigned_value)) : NAN);
+  };
+  const auto unscaled = [](uint64_t raw) { return static_cast<double>(raw); };
+  publish_raw(this->flow_rate_sensor_, wilo_protocol::KEY_ACTUAL_FLOW, wilo_protocol::decode_biased_u32_q10);
+  publish_raw(this->differential_pressure_sensor_, wilo_protocol::KEY_ACTUAL_HEAD, wilo_protocol::decode_u16_q10);
+  publish_raw(this->medium_temperature_sensor_, wilo_protocol::KEY_MEDIUM_TEMP, [](uint64_t raw) {
+    double celsius = NAN;
+    wilo_protocol::decode_medium_temp_c(raw, &celsius);
+    return celsius;
+  });
+  publish_raw(this->power_sensor_, wilo_protocol::KEY_ELECTRICAL_POWER, wilo_protocol::decode_power_watts);
+  publish_raw(this->energy_sensor_, wilo_protocol::KEY_ELECTRICAL_ENERGY, wilo_protocol::decode_energy_kwh);
+  publish_raw(this->speed_sensor_, wilo_protocol::KEY_MOTOR_SPEED, wilo_protocol::decode_biased_u16_q1);
+  publish_raw(this->operating_hours_sensor_, wilo_protocol::KEY_OPERATING_SECONDS, wilo_protocol::decode_operating_hours);
+  publish_raw(this->max_head_sensor_, wilo_protocol::KEY_MAX_HEAD, wilo_protocol::decode_biased_u32_q10);
+  publish_raw(this->max_flow_sensor_, wilo_protocol::KEY_MAX_FLOW, wilo_protocol::decode_biased_u32_q10);
+  publish_raw(this->pump_status_code_sensor_, wilo_protocol::KEY_INSTALLATION_TYPE, unscaled);
+  publish_raw(this->air_venting_remaining_sensor_, wilo_protocol::KEY_AIR_VENTING_REMAINING, unscaled);
 
   // Sync switches with true pump state
   if (this->pump_run_switch_ != nullptr) {
@@ -1383,76 +1327,50 @@ void WiloBtComponent::publish_decoded_sensors_() {
       this->air_venting_switch_->publish_state(this->air_venting_active_);
     }
   }
-  if (this->air_venting_remaining_sensor_ != nullptr) {
-    if (const auto *v = find_val(wilo_protocol::KEY_AIR_VENTING_REMAINING);
-        v != nullptr && v->type == wilo_protocol::CborValue::Type::UNSIGNED &&
-        !wilo_protocol::is_invalid_raw_u32(v->unsigned_value)) {
-      this->air_venting_remaining_sensor_->publish_state(static_cast<float>(v->unsigned_value));
-    }
-  }
 
-  // Control mode & select sync
+  // Never display a requested mode as an actual pump setting.
   const auto *mode_val = find_val(wilo_protocol::KEY_CONTROL_MODE);
-  if (mode_val != nullptr && mode_val->type == wilo_protocol::CborValue::Type::UNSIGNED) {
-    const std::string mode_str = wilo_protocol::control_mode_to_string(mode_val->unsigned_value);
-    if (this->control_mode_code_sensor_ != nullptr) {
-      this->control_mode_code_sensor_->publish_state(static_cast<float>(mode_val->unsigned_value));
-    }
-    if (this->control_mode_text_sensor_ != nullptr) {
-      this->control_mode_text_sensor_->publish_state(mode_str);
-    }
-    if (this->control_mode_select_ != nullptr) {
-      uint16_t check_mode = 0;
-      if (wilo_protocol::control_mode_from_string(mode_str, &check_mode)) {
-        if (!this->control_mode_select_->has_state() || this->control_mode_select_->current_option() != mode_str) {
-          this->control_mode_select_->publish_state(mode_str);
-        }
-      }
-    }
-  }
+  const bool known_mode = mode_val != nullptr && mode_val->type == wilo_protocol::CborValue::Type::UNSIGNED &&
+                          mode_val->unsigned_value < 255;
+  const uint64_t mode = known_mode ? mode_val->unsigned_value : 255;
+  const std::string mode_str = wilo_protocol::control_mode_to_string(mode);
+  publish_value(this->control_mode_code_sensor_, known_mode ? static_cast<float>(mode) : NAN);
+  if (this->control_mode_text_sensor_ != nullptr && this->control_mode_text_sensor_->state != mode_str)
+    this->control_mode_text_sensor_->publish_state(mode_str);
+  uint16_t check_mode = 0;
+  if (this->control_mode_select_ != nullptr && wilo_protocol::control_mode_from_string(mode_str, &check_mode) &&
+      (!this->control_mode_select_->has_state() || this->control_mode_select_->current_option() != mode_str))
+    this->control_mode_select_->publish_state(mode_str);
 
-  // Setpoint sensors & control number sync
+  // 0x06F7 is expressed in RPM for n-const. Publish metres only in pressure modes.
   const auto *sp_val = find_val(wilo_protocol::KEY_SETPOINT_NORM);
-  if (sp_val != nullptr && sp_val->type == wilo_protocol::CborValue::Type::UNSIGNED) {
-    const float sp_pct = static_cast<float>(wilo_protocol::decode_setpoint_percent(sp_val->unsigned_value));
-    if (this->setpoint_percent_sensor_ != nullptr) {
-      this->setpoint_percent_sensor_->publish_state(sp_pct);
-    }
-    if (this->setpoint_percent_control_number_ != nullptr) {
-      const float snapped_pct = std::round(sp_pct);
-      if (!this->setpoint_percent_control_number_->has_state() ||
-          std::fabs(this->setpoint_percent_control_number_->state - snapped_pct) >= 0.5f) {
-        this->setpoint_percent_control_number_->publish_state(snapped_pct);
-      }
-    }
-    if (mode_val != nullptr && mode_val->type == wilo_protocol::CborValue::Type::UNSIGNED) {
-      if (const auto *scale_map = find_val(wilo_protocol::KEY_SETPOINT_SCALE_MAP); scale_map != nullptr) {
-        double phys_sp = 0.0;
-        if (wilo_protocol::compute_physical_setpoint(sp_val->unsigned_value, mode_val->unsigned_value, *scale_map,
-                                                     &phys_sp)) {
-          const float sp_f = static_cast<float>(phys_sp);
-          if (this->setpoint_sensor_ != nullptr) {
-            this->setpoint_sensor_->publish_state(sp_f);
-          }
-          const uint64_t mode = mode_val->unsigned_value;
-          if (this->setpoint_control_number_ != nullptr &&
-              (mode == 8 || mode == 9 || mode == 10 || mode == 16 || mode == 17)) {
-            const float snapped_m = std::round(sp_f * 10.0f) / 10.0f;
-            if (!this->setpoint_control_number_->has_state() ||
-                std::fabs(this->setpoint_control_number_->state - snapped_m) >= 0.05f) {
-              this->setpoint_control_number_->publish_state(snapped_m);
-            }
-          }
-        }
-      }
-    }
+  const auto *scale_map = find_val(wilo_protocol::KEY_SETPOINT_SCALE_MAP);
+  const auto *min_map = find_val(wilo_protocol::KEY_SETPOINT_MIN_MAP);
+  const auto *max_map = find_val(wilo_protocol::KEY_SETPOINT_MAX_MAP);
+  double meters = NAN;
+  float pct = NAN;
+  if (wilo_protocol::has_manual_setpoint(mode) && sp_val != nullptr &&
+      sp_val->type == wilo_protocol::CborValue::Type::UNSIGNED && sp_val->unsigned_value <= 16384) {
+    pct = static_cast<float>(wilo_protocol::decode_setpoint_percent(sp_val->unsigned_value));
+    if (scale_map != nullptr)
+      wilo_protocol::compute_physical_setpoint(sp_val->unsigned_value, mode, *scale_map, &meters);
   }
+  publish_value(this->setpoint_sensor_, static_cast<float>(meters));
+  publish_value(this->setpoint_percent_sensor_, pct);
+  uint16_t raw = 0;
+  const bool writable = wilo_protocol::encode_percent_setpoint(pct, mode, min_map, max_map, &raw);
+  publish_value(this->setpoint_percent_control_number_, writable ? std::round(pct) : NAN);
+  publish_value(this->setpoint_control_number_, writable ? std::round(static_cast<float>(meters) * 10) / 10 : NAN);
 }
 
 void WiloBtComponent::publish_alarm_entities_() {
   // Authoritative fault & warning state ONLY from 0x0C8B (Failure.List) + 0x0C8C (FailureDetail)
   const auto *alarms = this->find_cached_value_(wilo_protocol::KEY_ACTIVE_ALARMS);
   if (alarms == nullptr || alarms->type != wilo_protocol::CborValue::Type::ARRAY) {
+    this->active_failure_ids_.clear();
+    this->failure_details_.clear();
+    if (this->active_alarms_text_sensor_ != nullptr)
+      this->active_alarms_text_sensor_->publish_state("Unbekannt");
     return;
   }
 
@@ -1489,13 +1407,13 @@ void WiloBtComponent::publish_alarm_entities_() {
 
 void WiloBtComponent::publish_raw_json_() {
   // Keep text_sensor states strictly <= 250 chars so Home Assistant never rejects them (>255 limit)
-  if (this->raw_static_json_text_sensor_ != nullptr && !this->static_values_.empty()) {
+  if (this->raw_static_json_text_sensor_ != nullptr) {
     this->raw_static_json_text_sensor_->publish_state(
-        wilo_protocol::key_map_to_compact_json(this->static_values_, 250, true));
+        wilo_protocol::key_map_to_compact_json(this->static_values_.values(), 250, true));
   }
-  if (this->raw_live_json_text_sensor_ != nullptr && !this->live_values_.empty()) {
+  if (this->raw_live_json_text_sensor_ != nullptr) {
     this->raw_live_json_text_sensor_->publish_state(
-        wilo_protocol::key_map_to_compact_json(this->live_values_, 250, true));
+        wilo_protocol::key_map_to_compact_json(this->live_values_.values(), 250, true));
   }
 }
 

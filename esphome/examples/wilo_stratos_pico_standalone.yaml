@@ -183,7 +183,7 @@ wilo_bt:
     name: "Max Flow"
 
   pump_status_code:
-    name: "Pump Status Code"
+    name: "Installation Type Code"
 
   control_mode_code:
     name: "Control Mode Code"

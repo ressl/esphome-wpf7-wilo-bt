@@ -12,11 +12,11 @@
  * Removed (returns -255):        RAUMISTTEMP, VORLAUFISTTEMP, KESSELSOLLTEMP,
  *                                 VORLAUFSOLLTEMP (KESSEL), ANZEIGE_HOCHDRUCK,
  *                                 ANZEIGE_NIEDERDRUCK, VERDICHTER,
- *                                 LAUFZEIT_VERDICHTER_*, HEIZKURVE,
+ *                                 LAUFZEIT_VERDICHTER_*, HEIZKURVE (KESSEL),
  *                                 FUSSPUNKT_HEIZKURVE, BIVALENZALTERNATIVTEMPERATUR_HZG,
  *                                 RAUM_FROSTSCHUTZTEMP, MAX/MIN_RUECKLAUFSOLLTEMP_WP,
  *                                 WARTUNG_BETRIEBS_STD, STILLSTANDZEIT
- * Removed (undecodable):         SOMMERBETRIEB (responds with "?")
+ * SOMMERBETRIEB is read from KESSEL as et_little_bool (see below).
  * Removed (no response):         All HEIZMODUL (0x500) signals
  *
  * Scan performed 2026-02-10 with both KESSEL (0x180) and MANAGER (0x480)
@@ -32,7 +32,7 @@
 
 extern const SignalRequest signalRequests[] = {
     // ========================================================================
-    // TIME AND DATE (MANAGER 0x480)
+    // TIME AND DATE (MANAGER 0x480), read as one bracketed snapshot per minute
     // ========================================================================
     {"JAHR", FREQ_1MIN, cm_manager},
     {"MONAT", FREQ_1MIN, cm_manager},
@@ -58,10 +58,9 @@ extern const SignalRequest signalRequests[] = {
     {"RAUMSOLLTEMP_NACHT", FREQ_30S, cm_manager},
     
     // ========================================================================
-    // BUFFER SETPOINTS (MANAGER 0x480)
-    // Heizungspuffer — no WW-Trinkwasserspeicher on this system
-    // EINSTELL_SPEICHERSOLLTEMP = 47°C (Puffer-Sollwert)
-    // EINSTELL_SPEICHERSOLLTEMP2 = 10°C (Eco/Absenkung)
+    // DHW SETPOINTS (MANAGER 0x480)
+    // Retained for existing number entities. This installation has no DHW tank.
+    // The heating buffer target is PUFFERSOLL, read from KESSEL.
     // ========================================================================
     {"EINSTELL_SPEICHERSOLLTEMP", FREQ_30S, cm_manager},
     {"EINSTELL_SPEICHERSOLLTEMP2", FREQ_30S, cm_manager},
@@ -76,12 +75,7 @@ extern const SignalRequest signalRequests[] = {
     {"HEISSGAS_TEMP", FREQ_30S, cm_kessel},          // Hot gas: 26-62°C
     {"PUFFERSOLL", FREQ_30S, cm_kessel},             // Buffer setpoint: 26-28°C
     
-    // ========================================================================
-    // BUFFER SETPOINTS (KESSEL 0x180) — redundancy
-    // ========================================================================
-    {"EINSTELL_SPEICHERSOLLTEMP", FREQ_30S, cm_kessel},
-    {"EINSTELL_SPEICHERSOLLTEMP2", FREQ_30S, cm_kessel},
-    
+    // EINSTELL_SPEICHERSOLLTEMP/2 are read back exclusively from the MANAGER.
     // ========================================================================
     // DIAGNOSTICS & WPM i STATUS (verified via 2026-11-16 CAN scan & ComfortSoft 4.2.0)
     // - 0x01d4 QUELLE_IST (KESSEL): Brine inlet temp (0.1 degC)
@@ -100,7 +94,7 @@ extern const SignalRequest signalRequests[] = {
     // ========================================================================
     {"QUELLE_IST", FREQ_30S, cm_kessel},
     {"MASCHINENDRUCK", FREQ_30S, cm_kessel},
-    {"SAMMEL_RELAISSTATUS", FREQ_30S, cm_kessel},
+    {"SAMMEL_RELAISSTATUS", FREQ_10S, cm_kessel},
     {"ZWEITER_WE_STATUS", FREQ_1MIN, cm_manager},
     {"LAUFZEIT_WP1", FREQ_10MIN, cm_kessel},
     {"LAUFZEIT_DHC1", FREQ_10MIN, cm_kessel},

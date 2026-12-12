@@ -21,7 +21,8 @@
 #   Writes happen only when the rounded setpoint changes (EEPROM-friendly).
 #
 #   Safety:
-#     - switched off: day and night setpoint go back to 21.0 degC once
+#     - switching off records a reset to 21.0 degC until both values are
+#       confirmed. A disabled controller at startup does not request a reset.
 #     - living room sensor invalid or silent > 60 min: back to 21.0 degC
 #     - paused (no write) while SG Ready is not "2 - Normal", the operating
 #       mode is not "Automatik", the CAN bridge is not running or the WPM i
@@ -54,6 +55,11 @@ input_boolean:
     name: "Raumführung Wohnzimmer"
     icon: mdi:home-thermometer-outline
 
+  # No initial value. HA restores the pending request across restarts.
+  wpf7_raumfuehrung_reset_pending:
+    name: "Raumführung Rückstellung ausstehend"
+    icon: mdi:timer-sand
+
 automation:
   - id: wpf7_raumfuehrung_wohnzimmer
     alias: "WPF7 Raumführung Wohnzimmer"
@@ -61,8 +67,7 @@ automation:
       Shifts the WPM i room setpoint (day + night) so that the living room reaches
       input_number.wpf7_wohnzimmer_zieltemperatur. Slow PI controller, see
       packages/wpf7_raumfuehrung.yaml.
-    mode: single
-    max_exceeded: silent
+    mode: queued
     triggers:
       - trigger: time_pattern
         minutes: "/30"
@@ -73,7 +78,16 @@ automation:
         id: ziel
       - trigger: state
         entity_id: input_boolean.wpf7_raumfuehrung
-        id: schalter
+        from: "on"
+        to: "off"
+        id: aus
+      - trigger: state
+        entity_id: input_boolean.wpf7_raumfuehrung
+        to: "on"
+        id: ein
+      - trigger: time_pattern
+        minutes: "/1"
+        id: nachholen
     variables:
       basis: 21.0
       kp: 1.0
@@ -84,6 +98,36 @@ automation:
       num_tag: number.stiebel_eltron_wpf_7_raum_solltemperatur_tag
       num_nacht: number.stiebel_eltron_wpf_7_raum_solltemperatur_nacht
     actions:
+      # Record the intent before checking connectivity or overriding modes.
+      - if:
+          - condition: trigger
+            id: aus
+        then:
+          - action: input_boolean.turn_on
+            target:
+              entity_id: input_boolean.wpf7_raumfuehrung_reset_pending
+          - action: input_number.set_value
+            target:
+              entity_id: input_number.wpf7_raumfuehrung_integral
+            data:
+              value: 0
+      - if:
+          - condition: state
+            entity_id: input_boolean.wpf7_raumfuehrung
+            state: "on"
+          - condition: state
+            entity_id: input_boolean.wpf7_raumfuehrung_reset_pending
+            state: "on"
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.wpf7_raumfuehrung_reset_pending
+      # A recovery tick must never run a PI step or start a new reset.
+      - condition: template
+        value_template: >-
+          {{ (is_state('input_boolean.wpf7_raumfuehrung', 'on') and trigger.id in ['ein', 'takt', 'ziel'])
+             or (is_state('input_boolean.wpf7_raumfuehrung', 'off')
+                 and is_state('input_boolean.wpf7_raumfuehrung_reset_pending', 'on')) }}
       - variables:
           ziel: "{{ states('input_number.wpf7_wohnzimmer_zieltemperatur') | float(none) }}"
           ist: "{{ states(wz) | float(none) }}"
@@ -93,85 +137,60 @@ automation:
           tag_ist: "{{ states(num_tag) | float(none) }}"
           nacht_ist: "{{ states(num_nacht) | float(none) }}"
           wpmi_ok: >-
-            {{ tag_ist is number and nacht_ist is number
+            {{ is_number(states(num_tag)) and is_number(states(num_nacht))
+               and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_reglerdaten_aktuell', 'on')
                and is_state('sensor.utility_room_stiebel_eltron_wpf_7_can_state', 'Läuft') }}
           gesperrt: >-
-            {{ not is_state('select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand', '2 - Normal')
+            {{ not is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_sg_ready_eingriff_aktiv', 'off')
+               or not is_state('select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand', '2 - Normal')
                or not is_state('select.stiebel_eltron_wpf_7_betriebsmodus_auswahl', 'Automatik') }}
           messung_ok: >-
             {{ ziel is number and ist is number and ist >= 10 and ist <= 35 and ist_alter_s | float(999999) < 3600 }}
+      # Apply the same interlock to resets, sensor fallback and normal PI writes.
+      - condition: template
+        value_template: "{{ wpmi_ok and not gesperrt }}"
       - choose:
-          # 1) room control switched off: give the setpoint back once, reset the I part
           - conditions:
-              - condition: state
-                entity_id: input_boolean.wpf7_raumfuehrung
-                state: "off"
+              - condition: template
+                value_template: "{{ is_state('input_boolean.wpf7_raumfuehrung', 'off') or not messung_ok }}"
             sequence:
               - if:
                   - condition: template
-                    value_template: "{{ trigger.id == 'schalter' and wpmi_ok }}"
-                then:
-                  - action: input_number.set_value
-                    target:
-                      entity_id: input_number.wpf7_raumfuehrung_integral
-                    data:
-                      value: 0
-                  - if:
-                      - condition: template
-                        value_template: "{{ (tag_ist - basis) | abs > 0.05 }}"
-                    then:
-                      - action: number.set_value
-                        target:
-                          entity_id: "{{ num_tag }}"
-                        data:
-                          value: "{{ basis }}"
-                  - if:
-                      - condition: template
-                        value_template: "{{ (nacht_ist - basis) | abs > 0.05 }}"
-                    then:
-                      - action: number.set_value
-                        target:
-                          entity_id: "{{ num_nacht }}"
-                        data:
-                          value: "{{ basis }}"
-                  - action: logbook.log
-                    data:
-                      name: "WPF7 Raumführung"
-                      message: "ausgeschaltet: Raum-Soll zurück auf {{ basis }} °C"
-                      entity_id: input_boolean.wpf7_raumfuehrung
-          # 2) WPM i not reachable, SG Ready active or mode not Automatik: do nothing
-          - conditions:
-              - condition: template
-                value_template: "{{ not wpmi_ok or gesperrt }}"
-            sequence:
-              - stop: "WPM i nicht bereit oder SG Ready/Betriebsmodus aktiv"
-          # 3) no valid living room temperature: fall back to the base setpoint
-          - conditions:
-              - condition: template
-                value_template: "{{ not messung_ok }}"
-            sequence:
-              - if:
-                  - condition: template
-                    value_template: "{{ (tag_ist - basis) | abs > 0.05 or (nacht_ist - basis) | abs > 0.05 }}"
+                    value_template: "{{ (tag_ist - basis) | abs > 0.05 }}"
                 then:
                   - action: number.set_value
                     target:
                       entity_id: "{{ num_tag }}"
                     data:
                       value: "{{ basis }}"
+              - if:
+                  - condition: template
+                    value_template: "{{ (nacht_ist - basis) | abs > 0.05 }}"
+                then:
                   - action: number.set_value
                     target:
                       entity_id: "{{ num_nacht }}"
                     data:
                       value: "{{ basis }}"
+              # Compare the pre-action readback. Only a later, confirmed
+              # pair can complete a reset that just sent a write.
+              - if:
+                  - condition: template
+                    value_template: "{{ (tag_ist - basis) | abs <= 0.05 and (nacht_ist - basis) | abs <= 0.05 }}"
+                  - condition: state
+                    entity_id: input_boolean.wpf7_raumfuehrung_reset_pending
+                    state: "on"
+                    for: "00:00:15"
+                then:
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.wpf7_raumfuehrung_reset_pending
                   - action: logbook.log
                     data:
                       name: "WPF7 Raumführung"
-                      message: >-
-                        Wohnzimmer-Temperatur ungültig oder seit {{ (ist_alter_s | float(0) / 60) | round(0) }} min
-                        ohne Meldung: Raum-Soll zurück auf {{ basis }} °C
+                      message: "Tag und Nacht sind wieder auf {{ basis }} °C eingestellt."
                       entity_id: input_boolean.wpf7_raumfuehrung
-        # 4) controller step
+        # Normal controller step
         default:
           - variables:
               e: "{{ (ziel - ist) | round(2) }}"
@@ -226,6 +245,6 @@ automation:
                 data:
                   name: "WPF7 Raumführung"
                   message: >-
-                    Wohnzimmer {{ ist }} °C, Ziel {{ ziel }} °C: Raum-Soll {{ tag_ist }} -> {{ soll }} °C
+                    Wohnzimmer {{ ist }} °C, Ziel {{ ziel }} °C. Raum-Soll {{ soll }} °C angefordert
                     (P {{ (kp * e) | round(2) }} K, I {{ i_neu }} K)
                   entity_id: input_boolean.wpf7_raumfuehrung

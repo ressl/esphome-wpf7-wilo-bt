@@ -12,25 +12,16 @@
           "cards": [
             {
               "type": "heading",
-              "heading": "Jetzt",
+              "heading": "Aktuell",
               "heading_style": "title",
-              "icon": "mdi:heat-pump"
-            },
-            {
-              "type": "tile",
-              "entity": "binary_sensor.heizung_verdichter_lauft",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Verdichter"
+              "icon": "mdi:home-analytics"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_fehlerstatus_klartext",
-              "primary": "Status",
-              "secondary": "{{ states('sensor.utility_room_stiebel_eltron_wpf_7_fehlerstatus_klartext') }}",
-              "icon": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv', 'on') %}mdi:alert-octagon{% else %}mdi:check-circle{% endif %}",
+              "entity": "sensor.wpf7_gesamtanforderung",
+              "primary": "{% if is_state('binary_sensor.heizung_verdichter_lauft','on') %}Heizbetrieb{% elif is_state('sensor.wpf7_gesamtanforderung','Leerlauf') %}Leerlauf{% elif is_state('sensor.wpf7_gesamtanforderung','Betrieb') %}Anforderung{% else %}Status offen{% endif %}",
+              "secondary": "{% set c = states('binary_sensor.heizung_verdichter_lauft') %}{{ 'Verdichter läuft' if c == 'on' else 'Verdichter aus' if c == 'off' else 'Verdichter unklar' }}",
+              "icon": "mdi:heat-pump",
               "tap_action": {
                 "action": "more-info"
               },
@@ -38,124 +29,230 @@
                 "columns": 6,
                 "rows": 1
               },
-              "color": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storung_aktiv', 'on') %}red{% else %}green{% endif %}"
+              "color": "{{ 'deep-orange' if is_state('binary_sensor.heizung_verdichter_lauft','on') else 'teal' if is_state('sensor.wpf7_gesamtanforderung','Leerlauf') else 'amber' }}"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_relaisstatus_klartext",
-              "primary": "Aktive Relais",
-              "secondary": "{{ states('sensor.utility_room_stiebel_eltron_wpf_7_relaisstatus_klartext') }}",
-              "icon": "mdi:electric-switch",
+              "entity": "sensor.living_room_climate_sensor_temperature",
+              "primary": "Raum · Ist / Ziel",
+              "secondary": "{% set v = states('sensor.living_room_climate_sensor_temperature') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else '–' }} / {% set v = states('input_number.wpf7_wohnzimmer_zieltemperatur') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:home-thermometer-outline",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "deep-orange"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_shelly_leistung",
+              "primary": "Stromaufnahme",
+              "secondary": "{% set v = states('sensor.wpf7_shelly_leistung') %}{{ (('%.0f' % (v | float)) | replace('.', ',')) ~ ' W' if is_number(v) else 'Keine Messung' }}",
+              "icon": "mdi:flash",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{{ 'amber' if is_number(states('sensor.wpf7_shelly_leistung')) else 'blue-grey' }}"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_can_state",
+              "primary": "CAN-Daten",
+              "secondary": "{% set n = [states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell'), states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_reglerdaten_aktuell'), states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_brennerdaten_aktuell'), states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storungsdaten_aktuell')] | select('eq','on') | list | count %}{% if is_state('sensor.utility_room_stiebel_eltron_wpf_7_can_state','Läuft') %}{{ n }}/4 aktuell{% else %}Bus prüfen{% endif %}",
+              "icon": "mdi:lan-connect",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{% set n = [states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell'), states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_reglerdaten_aktuell'), states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_brennerdaten_aktuell'), states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storungsdaten_aktuell')] | select('eq','on') | list | count %}{{ 'green' if n == 4 and is_state('sensor.utility_room_stiebel_eltron_wpf_7_can_state','Läuft') else 'amber' }}"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "binary_sensor.wpf7_wilo_bereit",
+              "primary": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_storung','on') %}Wilo · Störung{% elif is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_warnung','on') %}Wilo · Warnung{% elif is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig','on') %}Wilo · Durchfluss{% elif is_state('binary_sensor.wpf7_wilo_bereit','on') %}Wilo · bereit{% else %}Wilo · prüfen{% endif %}",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom') %}{{ (('%.3f' % (v | float)) | replace('.', ',')) ~ ' m³/h' if is_number(v) else 'Messung fehlt' }}",
+              "icon": "mdi:pump",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_storung','on') or is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig','on') %}red{% elif is_state('binary_sensor.wpf7_wilo_bereit','on') and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_warnung','off') and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_storung','off') %}teal{% else %}amber{% endif %}"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand",
+              "primary": "SG Ready",
+              "secondary": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_sg_ready_eingriff_aktiv','on') %}Eingriff aktiv{% elif not is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_sg_ready_eingriff_aktiv','off') %}Status offen{% else %}{{ states('select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand') }}{% endif %}",
+              "icon": "mdi:solar-power",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{{ 'teal' if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_sg_ready_eingriff_aktiv','off') and is_state('select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand','2 - Normal') else 'amber' }}"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_fehlertext",
+              "primary": "WPM i prüfen",
+              "secondary": "{{ states('sensor.wpf7_fehlertext') if has_value('sensor.wpf7_fehlertext') else 'Störungsdaten fehlen' }}",
+              "icon": "mdi:alert-octagon-outline",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
                 "columns": 12,
-                "rows": 1
+                "rows": "auto"
               },
-              "color": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais', 'on') %}orange{% elif is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_quellenpumpe', 'on') %}amber{% else %}blue-grey{% endif %}"
-            },
-            {
-              "type": "custom:mushroom-template-card",
-              "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1",
-              "primary": "Heizstab (DHC)",
-              "secondary": "{% set d1 = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1', 'on') %}{% set d2 = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_2_dhc2', 'on') %}{% if d1 and d2 %}Stufe 1+2{% elif d1 %}Stufe 1{% elif d2 %}Stufe 2{% else %}Aus{% endif %}",
-              "icon": "mdi:heating-coil",
-              "tap_action": {
-                "action": "more-info"
-              },
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "color": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1', 'on') or is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_2_dhc2', 'on') %}red{% else %}blue-grey{% endif %}"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_verdichter_rest_stillstandszeit",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Rest-Stillstand"
-            },
-            {
-              "type": "tile",
-              "entity": "select.stiebel_eltron_wpf_7_betriebsmodus_auswahl",
-              "grid_options": {
-                "columns": 12,
-                "rows": 2
-              },
-              "name": "Betriebsmodus",
-              "features": [
+              "color": "red",
+              "visibility": [
                 {
-                  "type": "select-options"
+                  "condition": "state",
+                  "entity": "sensor.wpf7_fehlertext",
+                  "state_not": "Keine Störung"
                 }
               ],
-              "features_position": "bottom"
+              "multiline_secondary": true
             },
             {
-              "type": "tile",
-              "entity": "select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
+              "type": "custom:mushroom-template-card",
+              "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig",
+              "primary": "Durchflussalarm · {% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom') %}{{ (('%.3f' % (v | float)) | replace('.', ',')) ~ ' m³/h' if is_number(v) else 'Messung fehlt' }}",
+              "secondary": "{% set h = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_sollwert') | float(none) %}{% if is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz','off') %}Schutz ausgeschaltet{% elif not is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz','on') %}Schutzstatus fehlt{% elif not is_state('binary_sensor.wpf7_wilo_bereit','on') or h is not number %}Förderhöhe nicht steuerbar{% elif h >= 3.45 %}Anhebung ausgeschöpft · {{ ('%.1f' % h) | replace('.', ',') }} m Soll{% else %}Automatische Anhebung bis 3,5 m möglich{% endif %}",
+              "icon": "mdi:waves-arrow-down",
+              "tap_action": {
+                "action": "more-info"
               },
-              "name": "SG Ready"
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "color": "red",
+              "visibility": [
+                {
+                  "condition": "state",
+                  "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig",
+                  "state": "on"
+                }
+              ],
+              "multiline_secondary": true
             },
             {
-              "type": "tile",
-              "entity": "binary_sensor.stiebel_eltron_wpf_7_evu_sperre_aktiv",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
+              "type": "custom:mushroom-template-card",
+              "entity": "binary_sensor.wpf7_sollwertabweichung",
+              "primary": "Tag und Nacht weichen ab",
+              "secondary": "Tag {% set v = states('number.stiebel_eltron_wpf_7_raum_solltemperatur_tag') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }} · Nacht {% set v = states('number.stiebel_eltron_wpf_7_raum_solltemperatur_nacht') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:thermometer-alert",
+              "tap_action": {
+                "action": "more-info"
               },
-              "name": "EVU-Sperre"
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "color": "amber",
+              "visibility": [
+                {
+                  "condition": "state",
+                  "entity": "binary_sensor.wpf7_sollwertabweichung",
+                  "state": "on"
+                }
+              ],
+              "multiline_secondary": true
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "input_boolean.wpf7_raumfuehrung_reset_pending",
+              "primary": "Raumführung · Rückstellung offen",
+              "secondary": "Warte auf 21 °C für Tag und Nacht",
+              "icon": "mdi:timer-sand",
+              "tap_action": {
+                "action": "none"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "color": "amber",
+              "visibility": [
+                {
+                  "condition": "state",
+                  "entity": "input_boolean.wpf7_raumfuehrung_reset_pending",
+                  "state": "on"
+                }
+              ],
+              "multiline_secondary": true,
+              "icon_tap_action": {
+                "action": "none"
+              }
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "input_boolean.wpf7_wilo_reset_pending",
+              "primary": "Wilo · Rückstellung offen",
+              "secondary": "Betriebssoll noch nicht bestätigt",
+              "icon": "mdi:timer-sand",
+              "tap_action": {
+                "action": "none"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "color": "amber",
+              "visibility": [
+                {
+                  "condition": "state",
+                  "entity": "input_boolean.wpf7_wilo_reset_pending",
+                  "state": "on"
+                }
+              ],
+              "multiline_secondary": true,
+              "icon_tap_action": {
+                "action": "none"
+              }
             }
-          ]
+          ],
+          "column_span": 3
         },
         {
           "type": "grid",
           "cards": [
             {
               "type": "heading",
-              "heading": "Raumführung Wohnzimmer",
+              "heading": "Raumführung",
               "heading_style": "title",
-              "icon": "mdi:home-thermometer"
+              "icon": "mdi:home-thermometer-outline"
             },
             {
-              "type": "tile",
+              "type": "custom:mushroom-template-card",
               "entity": "input_boolean.wpf7_raumfuehrung",
+              "primary": "{% if is_state('input_boolean.wpf7_raumfuehrung','off') %}Regelung aus{% elif not is_state('input_boolean.wpf7_raumfuehrung','on') %}Status offen{% elif not is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_sg_ready_eingriff_aktiv','off') or not is_state('select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand','2 - Normal') %}Pause · SG Ready{% elif not is_state('select.stiebel_eltron_wpf_7_betriebsmodus_auswahl','Automatik') %}Pause · Betriebsmodus{% elif not is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_reglerdaten_aktuell','on') or not is_state('sensor.utility_room_stiebel_eltron_wpf_7_can_state','Läuft') or not is_number(states('number.stiebel_eltron_wpf_7_raum_solltemperatur_tag')) or not is_number(states('number.stiebel_eltron_wpf_7_raum_solltemperatur_nacht')) %}Warte auf Regler{% elif not is_number(states('input_number.wpf7_wohnzimmer_zieltemperatur')) or not (10 <= states('sensor.living_room_climate_sensor_temperature') | float(-1) <= 35 and has_value('sensor.living_room_climate_sensor_temperature') and (now() - states.sensor.living_room_climate_sensor_temperature.last_reported).total_seconds() < 3600) %}Messwert fehlt{% else %}Regelung aktiv{% endif %}",
+              "secondary": "Referenz · Wohnzimmer",
+              "icon": "mdi:thermostat",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 12,
                 "rows": 1
               },
-              "name": "Raumführung",
-              "features": [
-                {
-                  "type": "toggle"
-                }
-              ],
-              "features_position": "inline"
-            },
-            {
-              "type": "markdown",
-              "content": "⚠️ **Hinweis:** Betriebsmodus steht auf `{{ states('select.stiebel_eltron_wpf_7_betriebsmodus_auswahl') }}` – Raumführung regelt nur im Modus **Automatik**.",
-              "grid_options": {
-                "columns": 12
-              },
-              "visibility": [
-                {
-                  "condition": "state",
-                  "entity": "input_boolean.wpf7_raumfuehrung",
-                  "state": "on"
-                },
-                {
-                  "condition": "state",
-                  "entity": "select.stiebel_eltron_wpf_7_betriebsmodus_auswahl",
-                  "state_not": "Automatik"
-                }
-              ]
+              "color": "teal"
             },
             {
               "type": "tile",
@@ -174,40 +271,59 @@
               "features_position": "bottom"
             },
             {
-              "type": "tile",
+              "type": "custom:mushroom-template-card",
               "entity": "sensor.living_room_climate_sensor_temperature",
+              "primary": "Wohnzimmer",
+              "secondary": "{% set v = states('sensor.living_room_climate_sensor_temperature') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:thermometer",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Wohnzimmer Ist"
+              "color": "blue"
             },
             {
-              "type": "tile",
-              "entity": "sensor.stiebel_eltron_wpf_7_raumsolltemp_i",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Raum-Soll WPM i"
-            },
-            {
-              "type": "tile",
+              "type": "custom:mushroom-template-card",
               "entity": "input_number.wpf7_raumfuehrung_integral",
+              "primary": "I-Anteil",
+              "secondary": "{% set v = states('input_number.wpf7_raumfuehrung_integral') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ ' K' if is_number(v) else '–' }}",
+              "icon": "mdi:sigma",
+              "tap_action": {
+                "action": "none"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "I-Anteil"
+              "color": "blue-grey",
+              "icon_tap_action": {
+                "action": "none"
+              }
             },
             {
-              "type": "tile",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_heizkurve",
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.stiebel_eltron_wpf_7_raumsolltemp_i",
+              "primary": "WPM · Tag",
+              "secondary": "{% set v = states('sensor.stiebel_eltron_wpf_7_raumsolltemp_i') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:weather-sunny",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Heizkurve"
+              "color": "blue",
+              "visibility": [
+                {
+                  "condition": "state",
+                  "entity": "input_boolean.wpf7_raumfuehrung",
+                  "state_not": "off"
+                }
+              ]
             },
             {
               "type": "tile",
@@ -216,12 +332,34 @@
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Soll Tag",
+              "name": "WPM · Tag",
               "visibility": [
                 {
                   "condition": "state",
                   "entity": "input_boolean.wpf7_raumfuehrung",
                   "state": "off"
+                }
+              ]
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.stiebel_eltron_wpf_7_raumsolltemp_nacht",
+              "primary": "WPM · Nacht",
+              "secondary": "{% set v = states('sensor.stiebel_eltron_wpf_7_raumsolltemp_nacht') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:weather-night",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "blue",
+              "visibility": [
+                {
+                  "condition": "state",
+                  "entity": "input_boolean.wpf7_raumfuehrung",
+                  "state_not": "off"
                 }
               ]
             },
@@ -232,7 +370,7 @@
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Soll Nacht",
+              "name": "WPM · Nacht",
               "visibility": [
                 {
                   "condition": "state",
@@ -248,297 +386,356 @@
           "cards": [
             {
               "type": "heading",
-              "heading": "Temperaturen & Hydraulik",
+              "heading": "Heizkreis",
               "heading_style": "title",
-              "icon": "mdi:thermometer"
+              "icon": "mdi:radiator"
             },
             {
-              "type": "tile",
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_fehlertext",
+              "primary": "WPM i · {{ states('select.stiebel_eltron_wpf_7_betriebsmodus_auswahl') }}",
+              "secondary": "{{ states('sensor.wpf7_fehlertext') if has_value('sensor.wpf7_fehlertext') else 'Störungsdaten fehlen' }}",
+              "icon": "mdi:heat-pump-outline",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": 1
+              },
+              "color": "{{ 'teal' if is_state('sensor.wpf7_fehlertext','Keine Störung') else 'amber' }}"
+            },
+            {
+              "type": "custom:mushroom-template-card",
               "entity": "sensor.stiebel_eltron_wpf_7_aussentemperatur",
+              "primary": "Außen",
+              "secondary": "{% set v = states('sensor.stiebel_eltron_wpf_7_aussentemperatur') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:thermometer",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Außen"
+              "color": "purple"
             },
             {
-              "type": "tile",
-              "entity": "sensor.stiebel_eltron_wpf_7_puffersolltemperatur",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Puffer-Soll"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.stiebel_eltron_wpf_7_wp_vorlauf_ist",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "WP Vorlauf"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.stiebel_eltron_wpf_7_vorlauf_solltemperatur",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Vorlauf-Soll"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.stiebel_eltron_wpf_7_rucklauf_ist_temperatur",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Rücklauf"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.stiebel_eltron_wpf_7_delta_t_vorlauf_rucklauf",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Spreizung ΔT"
-            },
-            {
-              "type": "tile",
+              "type": "custom:mushroom-template-card",
               "entity": "sensor.utility_room_stiebel_eltron_wpf_7_quellen_isttemperatur_sole",
+              "primary": "Sole",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_quellen_isttemperatur_sole') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:thermometer-water",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Sole Ist"
+              "color": "cyan"
             },
             {
-              "type": "tile",
-              "entity": "sensor.stiebel_eltron_wpf_7_heissgas_temperatur",
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.stiebel_eltron_wpf_7_wp_vorlauf_ist",
+              "primary": "Vorlauf",
+              "secondary": "{% set v = states('sensor.stiebel_eltron_wpf_7_wp_vorlauf_ist') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:thermometer-chevron-up",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Heißgas"
+              "color": "deep-orange"
             },
             {
-              "type": "tile",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom",
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.stiebel_eltron_wpf_7_rucklauf_ist_temperatur",
+              "primary": "Rücklauf",
+              "secondary": "{% set v = states('sensor.stiebel_eltron_wpf_7_rucklauf_ist_temperatur') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:thermometer-chevron-down",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Wilo Durchfluss"
+              "color": "blue"
             },
             {
-              "type": "tile",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_wassertemperatur",
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.stiebel_eltron_wpf_7_delta_t_vorlauf_rucklauf",
+              "primary": "Spreizung",
+              "secondary": "{% set v = states('sensor.stiebel_eltron_wpf_7_delta_t_vorlauf_rucklauf') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ ' K' if is_number(v) else '–' }}",
+              "icon": "mdi:delta",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Wilo Wasser"
+              "color": "blue-grey"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.stiebel_eltron_wpf_7_puffersolltemperatur",
+              "primary": "Puffer-Soll",
+              "secondary": "{% set v = states('sensor.stiebel_eltron_wpf_7_puffersolltemperatur') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' °C' if is_number(v) else '–' }}",
+              "icon": "mdi:storage-tank",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "teal"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1",
+              "primary": "Heizstab",
+              "secondary": "{% set ok = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell','on') %}{% set a = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1') %}{% set b = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_2_dhc2') %}{% if not ok or a not in ['on','off'] or b not in ['on','off'] %}Unbekannt{% elif a == 'on' and b == 'on' %}Stufe 1 + 2{% elif a == 'on' %}Stufe 1{% elif b == 'on' %}Stufe 2{% else %}Aus{% endif %}",
+              "icon": "mdi:heating-coil",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{% set ok = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell','on') %}{% set a = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_1_dhc1') %}{% set b = states('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_heizstab_stufe_2_dhc2') %}{{ 'red' if ok and 'on' in [a,b] else 'blue-grey' }}"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_verdichter_rest_stillstandszeit",
+              "primary": "Reststillstand",
+              "secondary": "{% set src = expand('sensor.utility_room_stiebel_eltron_wpf_7_verdichter_rest_stillstandszeit') | first | default(none) %}{% set s = src.state | int(-1) if src is not none else -1 %}{% if s < 0 or not is_state('sensor.utility_room_stiebel_eltron_wpf_7_can_state','Läuft') or (s > 0 and (now() - src.last_reported).total_seconds() > 120) %}Messung fehlt{% elif s == 0 %}Keine Restzeit{% else %}{{ s // 60 }} min {{ '%02d' % (s % 60) }} s{% endif %}",
+              "icon": "mdi:timer-sand",
+              "tap_action": {
+                "action": "none"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "blue-grey",
+              "icon_tap_action": {
+                "action": "none"
+              }
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_relaisstatus_klartext",
+              "primary": "Aktive Relais",
+              "secondary": "{% set ok = is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell','on') %}{{ states('sensor.utility_room_stiebel_eltron_wpf_7_relaisstatus_klartext') if ok else 'Unbekannt' }}",
+              "icon": "mdi:electric-switch",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "color": "blue-grey",
+              "multiline_secondary": true
             }
           ]
         },
         {
           "type": "grid",
-          "column_span": 2,
           "cards": [
             {
               "type": "heading",
-              "heading": "Effizienz, COP & Energie",
+              "heading": "Hydraulik",
               "heading_style": "title",
-              "icon": "mdi:flash"
+              "icon": "mdi:pump"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.stiebel_eltron_wpf_7_geschatzter_cop",
-              "primary": "Live-COP",
-              "secondary": "{% set c = states('sensor.stiebel_eltron_wpf_7_geschatzter_cop') %}{% if is_number(c) %}{{ c | float | round(2) }} · {{ states('sensor.utility_room_stiebel_eltron_wpf_7_cop_volumenstrom_quelle') }}{% else %}Standby · {{ states('sensor.utility_room_stiebel_eltron_wpf_7_cop_volumenstrom_quelle') }}{% endif %}",
+              "entity": "sensor.wpf7_durchflussreserve",
+              "primary": "Reserve zur Warnschwelle",
+              "secondary": "{% set r = states('sensor.wpf7_durchflussreserve') %}{% if is_number(r) %}{{ ('%+.3f' % (r | float)) | replace('.', ',') }} m³/h · Grenze 0,750 m³/h{% elif is_state('sensor.wpf7_gesamtanforderung','Leerlauf') %}Im Leerlauf nicht bewertet{% else %}Keine aktuelle Lastmessung{% endif %}",
+              "icon": "mdi:waves-arrow-right",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": 1
+              },
+              "color": "{% set r = states('sensor.wpf7_durchflussreserve') %}{{ 'amber' if is_number(r) and r|float < 0 else 'teal' if is_number(r) else 'blue-grey' }}"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_forderhohe",
+              "primary": "Förderhöhe",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_forderhohe') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ ' m' if is_number(v) else '–' }}",
               "icon": "mdi:gauge",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
-              "color": "{% set c = states('sensor.stiebel_eltron_wpf_7_geschatzter_cop') %}{% if not is_number(c) %}blue-grey{% elif c | float >= 4.0 %}green{% elif c | float >= 3.0 %}amber{% else %}red{% endif %}"
+              "color": "cyan"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live",
-              "primary": "Wärmeleistung",
-              "secondary": "{% set w = states('sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live') %}{{ ('%.2f kW' % (w | float)) if is_number(w) else 'unbekannt' }}",
-              "icon": "mdi:fire",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_sollwert",
+              "primary": "Sollwert",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_sollwert') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' m' if is_number(v) else '–' }}",
+              "icon": "mdi:target",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
-              "color": "{% set w = states('sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live') | float(0) %}{{ 'deep-orange' if w > 0.1 else 'blue-grey' }}"
+              "color": "cyan"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.shelly_power_meter_heating_pump_total_active_power",
-              "primary": "El. Leistung",
-              "secondary": "{% set p = states('sensor.shelly_power_meter_heating_pump_total_active_power') %}{% set wp = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_elektrische_leistung') %}{{ ('%.0f W' % (p | float)) if is_number(p) else '?' }}{% if is_number(wp) %} (Wilo {{ wp | float | round(0) }} W){% endif %}",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_elektrische_leistung",
+              "primary": "Leistung",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_elektrische_leistung') %}{{ (('%.0f' % (v | float)) | replace('.', ',')) ~ ' W' if is_number(v) else '–' }}",
               "icon": "mdi:flash",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
-              "color": "{% set p = states('sensor.shelly_power_meter_heating_pump_total_active_power') | float(0) %}{{ 'amber' if p > 200 else 'blue-grey' }}"
+              "color": "cyan"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_tages_az",
-              "primary": "Tages-AZ",
-              "secondary": "{% set v = states('sensor.heizung_tages_az') %}{{ v | float | round(2) if is_number(v) else 'wartet auf Lauf' }}",
-              "icon": "mdi:chart-line-variant",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_drehzahl",
+              "primary": "Drehzahl",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_drehzahl') %}{{ (('%.0f' % (v | float)) | replace('.', ',')) ~ ' U/min' if is_number(v) else '–' }}",
+              "icon": "mdi:speedometer",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
-              "color": "{% set v = states('sensor.heizung_tages_az') %}{{ 'green' if is_number(v) and v|float >= 3.5 else ('amber' if is_number(v) else 'blue-grey') }}"
+              "color": "cyan"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_monats_az",
-              "primary": "Monats-AZ",
-              "secondary": "{% set v = states('sensor.heizung_monats_az') %}{{ v | float | round(2) if is_number(v) else 'sammelt Daten' }}",
-              "icon": "mdi:calendar-month",
+              "entity": "sensor.wpf7_durchfluss_zuletzt",
+              "primary": "Durchfluss unter Last",
+              "secondary": "{% set v = states('sensor.wpf7_durchfluss_zuletzt') %}{% set t = state_attr('sensor.wpf7_durchfluss_zuletzt','ende') | float(0) %}{% set minutes = state_attr('sensor.wpf7_durchfluss_zuletzt','minuten') | int(0) %}{% set valid = is_number(v) and minutes > 0 and 0 <= as_timestamp(now()) - t < 43200 %}{% if valid %}Ø {{ ('%.3f' % (v | float)) | replace('.', ',') }} m³/h · {{ minutes }} min bis {{ t | timestamp_custom('%H:%M') }}{% else %}Noch kein vollständiger 5-Minuten-Wert{% endif %}",
+              "icon": "mdi:chart-timeline-variant",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 12,
                 "rows": 1
               },
-              "color": "{% set v = states('sensor.heizung_monats_az') %}{{ 'green' if is_number(v) and v|float >= 3.5 else ('amber' if is_number(v) else 'blue-grey') }}"
+              "color": "{% set v = states('sensor.wpf7_durchfluss_zuletzt') %}{% set t = state_attr('sensor.wpf7_durchfluss_zuletzt','ende') | float(0) %}{% set minutes = state_attr('sensor.wpf7_durchfluss_zuletzt','minuten') | int(0) %}{% set valid = is_number(v) and minutes > 0 and 0 <= as_timestamp(now()) - t < 43200 %}{{ 'amber' if valid and v | float < 0.75 else 'blue' if valid else 'blue-grey' }}"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_jahres_az_jaz",
-              "primary": "Jahres-AZ (JAZ)",
-              "secondary": "{% set v = states('sensor.heizung_jahres_az_jaz') %}{{ v | float | round(2) if is_number(v) else 'sammelt Daten' }}",
-              "icon": "mdi:calendar-star",
+              "entity": "input_number.wpf7_wilo_sollwert_betrieb",
+              "primary": "Automatische Anhebung",
+              "secondary": "{% set h = states('input_number.wpf7_wilo_sollwert_betrieb') %}{% if not is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz','on') %}Schutz nicht aktiv{% elif is_number(h) and h | float >= 3.45 %}Betrieb {% set v = states('input_number.wpf7_wilo_sollwert_betrieb') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' m' if is_number(v) else '–' }} · Automatik bis 3,5 m{% else %}{% set h = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_sollwert') | float(none) %}{% if is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz','off') %}Schutz ausgeschaltet{% elif not is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz','on') %}Schutzstatus fehlt{% elif not is_state('binary_sensor.wpf7_wilo_bereit','on') or h is not number %}Förderhöhe nicht steuerbar{% elif h >= 3.45 %}Anhebung ausgeschöpft · {{ ('%.1f' % h) | replace('.', ',') }} m Soll{% else %}Automatische Anhebung bis 3,5 m möglich{% endif %}{% endif %}",
+              "icon": "mdi:shield-check-outline",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 12,
                 "rows": 1
               },
-              "color": "{% set v = states('sensor.heizung_jahres_az_jaz') %}{{ 'green' if is_number(v) and v|float >= 3.5 else ('amber' if is_number(v) else 'blue-grey') }}"
+              "color": "{{ 'amber' if states('input_number.wpf7_wilo_sollwert_betrieb') | float(-1) >= 3.45 else 'blue-grey' }}"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_strom_tag",
-              "primary": "Strom heute",
-              "secondary": "{% set v = states('sensor.heizung_strom_tag') | float(none) %}{{ ('%.2f kWh' % v) if v is number else 'unbekannt' }}",
-              "icon": "mdi:lightning-bolt",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_protokollstatus",
+              "primary": "Wilo · {{ states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_protokollstatus') }}",
+              "secondary": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_authentifiziert','on') and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_verbunden','on') %}Meldungen · {{ states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_aktive_meldungen') }}{% else %}Keine Verbindung zur Pumpe{% endif %}",
+              "icon": "mdi:bluetooth-connect",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 12,
                 "rows": 1
               },
-              "color": "amber"
+              "color": "{{ 'teal' if is_state('binary_sensor.wpf7_wilo_bereit','on') and is_state('sensor.utility_room_stiebel_eltron_wpf_7_wilo_aktive_meldungen','Keine') else 'amber' }}"
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cards": [
+            {
+              "type": "heading",
+              "heading": "Leistung & Taktung",
+              "heading_style": "title",
+              "icon": "mdi:lightning-bolt-outline"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_strom_monat",
-              "primary": "Strom Monat",
-              "secondary": "{% set v = states('sensor.heizung_strom_monat') | float(none) %}{{ ('%.1f kWh' % v) if v is number else 'unbekannt' }}",
-              "icon": "mdi:lightning-bolt",
+              "entity": "sensor.stiebel_eltron_wpf_7_geschatzter_cop",
+              "primary": "Live-COP",
+              "secondary": "{% if is_number(states('sensor.stiebel_eltron_wpf_7_geschatzter_cop')) %}{% set v = states('sensor.stiebel_eltron_wpf_7_geschatzter_cop') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else '–' }} · {{ states('sensor.utility_room_stiebel_eltron_wpf_7_cop_volumenstrom_quelle') }}{% elif is_state('binary_sensor.heizung_verdichter_lauft','off') and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell','on') %}Standby{% else %}Messung fehlt{% endif %}",
+              "icon": "mdi:gauge",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 12,
                 "rows": 1
               },
-              "color": "amber"
+              "color": "teal"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_strom_jahr",
-              "primary": "Strom Jahr",
-              "secondary": "{% set v = states('sensor.heizung_strom_jahr') | float(none) %}{{ ('%.0f kWh' % v) if v is number else 'unbekannt' }}",
-              "icon": "mdi:lightning-bolt",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live",
+              "primary": "Wärmeleistung",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ ' kW' if is_number(v) else '–' }}",
+              "icon": "mdi:fire",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
-                "rows": 1
-              },
-              "color": "amber"
-            },
-            {
-              "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_warme_tag",
-              "primary": "Wärme heute",
-              "secondary": "{% set v = states('sensor.heizung_warme_tag') | float(none) %}{{ ('%.2f kWh' % v) if v is number else '0,00 kWh' }}",
-              "icon": "mdi:fire-circle",
-              "tap_action": {
-                "action": "more-info"
-              },
-              "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
               "color": "deep-orange"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_warme_monat",
-              "primary": "Wärme Monat",
-              "secondary": "{% set v = states('sensor.heizung_warme_monat') | float(none) %}{{ ('%.1f kWh' % v) if v is number else '0,0 kWh' }}",
-              "icon": "mdi:fire-circle",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wp_leistung_ohne_wilo",
+              "primary": "WP ohne Wilo",
+              "secondary": "{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_wp_leistung_ohne_wilo') %}{{ (('%.0f' % (v | float)) | replace('.', ',')) ~ ' W' if is_number(v) else '–' }}",
+              "icon": "mdi:flash",
               "tap_action": {
                 "action": "more-info"
               },
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
-              "color": "deep-orange"
-            },
-            {
-              "type": "custom:mushroom-template-card",
-              "entity": "sensor.heizung_warme_jahr",
-              "primary": "Wärme Jahr",
-              "secondary": "{% set v = states('sensor.heizung_warme_jahr') | float(none) %}{{ ('%.0f kWh' % v) if v is number else '0 kWh' }}",
-              "icon": "mdi:fire-circle",
-              "tap_action": {
-                "action": "more-info"
-              },
-              "grid_options": {
-                "columns": 4,
-                "rows": 1
-              },
-              "color": "deep-orange"
+              "color": "amber"
             },
             {
               "type": "tile",
               "entity": "sensor.verdichter_laufzeit_heute",
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
               "name": "Laufzeit heute"
@@ -547,7 +744,7 @@
               "type": "tile",
               "entity": "sensor.verdichter_starts_heute",
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
               "name": "Starts heute"
@@ -556,10 +753,25 @@
               "type": "tile",
               "entity": "sensor.verdichter_laufzeit_gestern",
               "grid_options": {
-                "columns": 4,
+                "columns": 6,
                 "rows": 1
               },
               "name": "Laufzeit gestern"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "binary_sensor.stiebel_eltron_wpf_7_evu_sperre_aktiv",
+              "primary": "EVU-Sperre",
+              "secondary": "{% set x = states('binary_sensor.stiebel_eltron_wpf_7_evu_sperre_aktiv') %}{{ 'Aktiv' if x == 'on' else 'Aus' if x == 'off' else 'Unbekannt' }}",
+              "icon": "mdi:transmission-tower",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{{ 'amber' if is_state('binary_sensor.stiebel_eltron_wpf_7_evu_sperre_aktiv','on') else 'blue-grey' }}"
             }
           ]
         },
@@ -568,16 +780,207 @@
           "cards": [
             {
               "type": "heading",
-              "heading": "Wilo Stratos PICO",
+              "heading": "Energie",
               "heading_style": "title",
-              "icon": "mdi:pump"
+              "icon": "mdi:lightning-bolt-circle"
             },
             {
               "type": "custom:mushroom-template-card",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_protokollstatus",
-              "primary": "Wilo Status",
-              "secondary": "{% set st = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_protokollstatus') %}{% set al = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_aktive_meldungen') %}{{ st }} · Meldungen: {{ al }}",
+              "entity": "sensor.heizung_strom_tag",
+              "primary": "Strom heute",
+              "secondary": "{% set v = states('sensor.heizung_strom_tag') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ ' kWh' if is_number(v) else '–' }}",
+              "icon": "mdi:flash",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "amber"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_warme_tag",
+              "primary": "Wärme heute",
+              "secondary": "{% set v = states('sensor.heizung_warme_tag') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ ' kWh' if is_number(v) else '–' }}",
+              "icon": "mdi:fire",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "deep-orange"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_strom_monat",
+              "primary": "Strom Monat",
+              "secondary": "{% set v = states('sensor.heizung_strom_monat') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' kWh' if is_number(v) else '–' }}",
+              "icon": "mdi:flash",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "amber"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_warme_monat",
+              "primary": "Wärme Monat",
+              "secondary": "{% set v = states('sensor.heizung_warme_monat') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' kWh' if is_number(v) else '–' }}",
+              "icon": "mdi:fire",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "deep-orange"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_strom_jahr",
+              "primary": "{% set t = as_timestamp(state_attr('sensor.heizung_strom_jahr','last_reset'), 0) %}Strom {{ 'ab ' ~ (t | timestamp_custom('%d.%m.')) if t > 0 else 'Jahr' }}",
+              "secondary": "{% set v = states('sensor.heizung_strom_jahr') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' kWh' if is_number(v) else '–' }}",
+              "icon": "mdi:flash",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "amber"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_warme_jahr",
+              "primary": "{% set t = as_timestamp(state_attr('sensor.heizung_warme_jahr','last_reset'), 0) %}Wärme {{ 'ab ' ~ (t | timestamp_custom('%d.%m.')) if t > 0 else 'Jahr' }}",
+              "secondary": "{% set v = states('sensor.heizung_warme_jahr') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' kWh' if is_number(v) else '–' }}",
+              "icon": "mdi:fire",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "deep-orange"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wilo_strom_tag",
+              "primary": "Wilo heute",
+              "secondary": "{% set v = states('sensor.wilo_strom_tag') %}{{ (('%.3f' % (v | float)) | replace('.', ',')) ~ ' kWh' if is_number(v) else '–' }}",
               "icon": "mdi:pump",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "cyan"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wilo_stromanteil_heute",
+              "primary": "Wilo-Anteil",
+              "secondary": "{% set v = states('sensor.wilo_stromanteil_heute') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' %' if is_number(v) else '–' }}",
+              "icon": "mdi:percent",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "cyan"
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cards": [
+            {
+              "type": "heading",
+              "heading": "Arbeitszahlen",
+              "heading_style": "title",
+              "icon": "mdi:chart-line"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_tages_az",
+              "primary": "Heute",
+              "secondary": "{% set v = states('sensor.heizung_tages_az') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else 'Sammelt Daten' }}",
+              "icon": "mdi:calendar-range",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "teal"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_monats_az",
+              "primary": "Monat",
+              "secondary": "{% set v = states('sensor.heizung_monats_az') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else 'Sammelt Daten' }}",
+              "icon": "mdi:calendar-range",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "teal"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_az_7_tage",
+              "primary": "7 Tage",
+              "secondary": "{% set ok = state_attr('sensor.wpf7_bilanz','bis') == ((now().date() - timedelta(days=1)) | string) %}{% set n = state_attr('sensor.wpf7_bilanz','anzahl') | int(0) if ok else 0 %}{% if n >= 7 %}{% set v = states('sensor.wpf7_az_7_tage') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else 'Sammelt Daten' }}{% else %}{{ n }} von 7 Tagen{% endif %}",
+              "icon": "mdi:calendar-range",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "teal"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_az_30_tage",
+              "primary": "30 Tage",
+              "secondary": "{% set ok = state_attr('sensor.wpf7_bilanz','bis') == ((now().date() - timedelta(days=1)) | string) %}{% set n = state_attr('sensor.wpf7_bilanz','anzahl') | int(0) if ok else 0 %}{% if n >= 30 %}{% set v = states('sensor.wpf7_az_30_tage') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else 'Sammelt Daten' }}{% else %}{{ n }} von 30 Tagen{% endif %}",
+              "icon": "mdi:calendar-range",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "teal"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_bilanz",
+              "primary": "{% set ok = state_attr('sensor.wpf7_bilanz','bis') == ((now().date() - timedelta(days=1)) | string) %}{% set n = state_attr('sensor.wpf7_bilanz','anzahl') | int(0) if ok else 0 %}Gemeinsam gemessen · {{ n }} {{ 'Tag' if n == 1 else 'Tage' }}",
+              "secondary": "{% set ok = state_attr('sensor.wpf7_bilanz','bis') == ((now().date() - timedelta(days=1)) | string) %}{% set n = state_attr('sensor.wpf7_bilanz','anzahl') | int(0) if ok else 0 %}{% if n and is_number(states('sensor.wpf7_bilanz')) %}{% set v = states('sensor.wpf7_bilanz') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else '–' }} · {{ strptime(state_attr('sensor.wpf7_bilanz','von'),'%Y-%m-%d').strftime('%d.%m.') }} – {{ strptime(state_attr('sensor.wpf7_bilanz','bis'),'%Y-%m-%d').strftime('%d.%m.') }}{% else %}Warte auf vollständige Tage{% endif %}",
+              "icon": "mdi:calendar-check-outline",
               "tap_action": {
                 "action": "more-info"
               },
@@ -585,223 +988,95 @@
                 "columns": 12,
                 "rows": 1
               },
-              "color": "{% if is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_storung', 'on') or is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig', 'on') %}red{% elif is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_warnung', 'on') %}amber{% elif is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wilo_verbunden', 'on') %}green{% else %}blue-grey{% endif %}"
+              "color": "teal"
             },
             {
-              "type": "tile",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_forderhohe",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.heizung_jahres_az_jaz",
+              "primary": "Jahresarbeitszahl",
+              "secondary": "{% set start = as_timestamp(today_at().replace(month=1, day=1)) %}{% set e = as_timestamp(state_attr('sensor.heizung_strom_jahr','last_reset'), 0) %}{% set q = as_timestamp(state_attr('sensor.heizung_warme_jahr','last_reset'), 0) %}{% if not e or not q %}Zählerstart unbekannt{% elif not (start <= e < start+60 and start <= q < start+60) %}Kein gemeinsamer Start am 1. Januar{% elif states('sensor.heizung_strom_jahr') | float(5) < 5 %}Warte auf 5 kWh Strom{% else %}{% set v = states('sensor.heizung_jahres_az_jaz') %}{{ (('%.2f' % (v | float)) | replace('.', ',')) ~ '' if is_number(v) else 'Zählerwerte fehlen' }}{% endif %}",
+              "icon": "mdi:calendar-star",
+              "tap_action": {
+                "action": "more-info"
               },
-              "name": "Förderhöhe Ist"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_elektrische_leistung",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Wilo Leistung"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_drehzahl",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Drehzahl"
-            },
-            {
-              "type": "tile",
-              "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Durchfluss-Alarm"
-            },
-            {
-              "type": "tile",
-              "entity": "number.utility_room_stiebel_eltron_wpf_7_wilo_sollwert_forderhohe",
-              "grid_options": {
-                "columns": 12,
-                "rows": 2
-              },
-              "name": "Sollwert Förderhöhe",
-              "features": [
-                {
-                  "type": "numeric-input",
-                  "style": "buttons"
-                }
-              ],
-              "features_position": "bottom"
-            },
-            {
-              "type": "tile",
-              "entity": "input_boolean.wpf7_wilo_standby_absenkung",
               "grid_options": {
                 "columns": 12,
                 "rows": 1
               },
-              "name": "Standby-Absenkung",
-              "features": [
-                {
-                  "type": "toggle"
-                }
-              ],
-              "features_position": "inline"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.wilo_strom_tag",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Wilo Strom heute"
-            },
-            {
-              "type": "tile",
-              "entity": "sensor.wilo_stromanteil_heute",
-              "grid_options": {
-                "columns": 6,
-                "rows": 1
-              },
-              "name": "Wilo Anteil heute"
+              "color": "{{ 'teal' if is_number(states('sensor.heizung_jahres_az_jaz')) else 'blue-grey' }}"
             }
           ]
         },
         {
           "type": "grid",
-          "column_span": 3,
           "cards": [
             {
               "type": "heading",
-              "heading": "Temperaturverlauf (24h)",
+              "heading": "Raumkomfort · 24 h",
               "heading_style": "title",
               "icon": "mdi:chart-line"
             },
             {
               "type": "custom:apexcharts-card",
               "grid_options": {
-                "columns": "full"
-              },
-              "header": {
-                "show": true,
-                "title": "Letzte 24 Stunden",
-                "show_states": true,
-                "colorize_states": true
+                "columns": 12,
+                "rows": "auto"
               },
               "graph_span": "24h",
-              "update_interval": "5min",
-              "yaxis": [
-                {
-                  "id": "t",
-                  "decimals": 0,
-                  "apex_config": {
-                    "tickAmount": 6
-                  }
-                }
-              ],
+              "update_interval": "2min",
               "apex_config": {
                 "chart": {
-                  "height": 320
+                  "height": 246,
+                  "toolbar": {
+                    "show": false
+                  }
                 },
                 "legend": {
-                  "show": true
+                  "show": true,
+                  "fontSize": "11px",
+                  "itemMargin": {
+                    "horizontal": 5
+                  }
                 },
-                "stroke": {
-                  "width": 2
+                "grid": {
+                  "strokeDashArray": 3
+                },
+                "noData": {
+                  "text": "Noch keine Messwerte"
+                },
+                "xaxis": {
+                  "labels": {
+                    "format": "HH:mm"
+                  }
                 }
+              },
+              "header": {
+                "show": false,
+                "show_states": false
               },
               "series": [
                 {
                   "entity": "sensor.living_room_climate_sensor_temperature",
                   "name": "Wohnzimmer",
-                  "color": "#e67e22",
-                  "yaxis_id": "t",
+                  "color": "#ff9b55",
                   "float_precision": 1,
-                  "group_by": {
-                    "func": "avg",
-                    "duration": "10min"
-                  }
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": "now",
+                  "stroke_width": 2
                 },
                 {
                   "entity": "input_number.wpf7_wohnzimmer_zieltemperatur",
                   "name": "Ziel",
-                  "color": "#27ae60",
-                  "yaxis_id": "t",
-                  "curve": "stepline",
+                  "color": "#42d6b1",
+                  "float_precision": 1,
+                  "show": {
+                    "legend_value": false
+                  },
                   "extend_to": "now",
-                  "float_precision": 1
-                },
-                {
-                  "entity": "sensor.stiebel_eltron_wpf_7_raumsolltemp_i",
-                  "name": "Raum-Soll",
-                  "color": "#8e44ad",
-                  "yaxis_id": "t",
-                  "curve": "stepline",
-                  "extend_to": "now",
-                  "float_precision": 1
-                },
-                {
-                  "entity": "sensor.stiebel_eltron_wpf_7_puffersolltemperatur",
-                  "name": "Puffer-Soll",
-                  "color": "#c0392b",
-                  "yaxis_id": "t",
-                  "curve": "stepline",
-                  "float_precision": 1,
-                  "group_by": {
-                    "func": "last",
-                    "duration": "10min"
-                  }
-                },
-                {
-                  "entity": "sensor.stiebel_eltron_wpf_7_wp_vorlauf_ist",
-                  "name": "Vorlauf",
-                  "color": "#e74c3c",
-                  "yaxis_id": "t",
-                  "opacity": 0.6,
-                  "float_precision": 1,
-                  "group_by": {
-                    "func": "avg",
-                    "duration": "10min"
-                  },
-                  "show": {
-                    "in_header": false
-                  }
-                },
-                {
-                  "entity": "sensor.stiebel_eltron_wpf_7_rucklauf_ist_temperatur",
-                  "name": "Rücklauf",
-                  "color": "#f39c12",
-                  "yaxis_id": "t",
-                  "opacity": 0.6,
-                  "float_precision": 1,
-                  "group_by": {
-                    "func": "avg",
-                    "duration": "10min"
-                  },
-                  "show": {
-                    "in_header": false
-                  }
-                },
-                {
-                  "entity": "sensor.stiebel_eltron_wpf_7_aussentemperatur",
-                  "name": "Außen",
-                  "color": "#3498db",
-                  "yaxis_id": "t",
-                  "float_precision": 1,
-                  "group_by": {
-                    "func": "avg",
-                    "duration": "10min"
-                  },
-                  "show": {
-                    "in_header": false
-                  }
+                  "stroke_width": 2,
+                  "curve": "stepline"
                 }
               ]
             }
@@ -809,92 +1084,579 @@
         },
         {
           "type": "grid",
-          "column_span": 3,
           "cards": [
             {
               "type": "heading",
-              "heading": "Heizkurve — Außen vs. Vorlauf/Rücklauf (7 Tage)",
+              "heading": "Heizkreis · 24 h",
               "heading_style": "title",
-              "icon": "mdi:chart-bell-curve-cumulative"
+              "icon": "mdi:chart-line"
             },
             {
               "type": "custom:apexcharts-card",
               "grid_options": {
-                "columns": "full"
+                "columns": 12,
+                "rows": "auto"
               },
-              "header": {
-                "title": "Letzte 7 Tage",
-                "show": true
-              },
-              "graph_span": "7d",
-              "update_interval": "5min",
+              "graph_span": "24h",
+              "update_interval": "2min",
               "apex_config": {
                 "chart": {
-                  "height": 300
+                  "height": 246,
+                  "toolbar": {
+                    "show": false
+                  }
                 },
-                "stroke": {
-                  "width": 2,
-                  "curve": "smooth"
+                "legend": {
+                  "show": true,
+                  "fontSize": "11px",
+                  "itemMargin": {
+                    "horizontal": 5
+                  }
+                },
+                "grid": {
+                  "strokeDashArray": 3
+                },
+                "noData": {
+                  "text": "Noch keine Messwerte"
+                },
+                "xaxis": {
+                  "labels": {
+                    "format": "HH:mm"
+                  }
                 }
               },
-              "yaxis": [
-                {
-                  "id": "temp",
-                  "min": "~-5",
-                  "max": "~35",
-                  "decimals": 0,
-                  "apex_config": {
-                    "tickAmount": 8,
-                    "title": {
-                      "text": "°C"
-                    }
-                  }
-                }
-              ],
+              "header": {
+                "show": false,
+                "show_states": false
+              },
               "series": [
                 {
-                  "entity": "sensor.stiebel_eltron_wpf_7_aussentemperatur",
-                  "name": "Außentemperatur",
-                  "color": "#3498db",
-                  "yaxis_id": "temp",
-                  "float_precision": 1,
-                  "group_by": {
-                    "func": "avg",
-                    "duration": "30min"
-                  }
-                },
-                {
                   "entity": "sensor.stiebel_eltron_wpf_7_wp_vorlauf_ist",
-                  "name": "WP Vorlauf",
-                  "color": "#e74c3c",
-                  "yaxis_id": "temp",
+                  "name": "Vorlauf",
+                  "color": "#ff9256",
                   "float_precision": 1,
-                  "group_by": {
-                    "func": "avg",
-                    "duration": "30min"
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "temperature",
+                  "statistics": {
+                    "type": "mean",
+                    "period": "5minute",
+                    "align": "middle"
                   }
                 },
                 {
                   "entity": "sensor.stiebel_eltron_wpf_7_rucklauf_ist_temperatur",
                   "name": "Rücklauf",
-                  "color": "#e67e22",
-                  "yaxis_id": "temp",
+                  "color": "#53beff",
                   "float_precision": 1,
-                  "group_by": {
-                    "func": "avg",
-                    "duration": "30min"
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "temperature",
+                  "statistics": {
+                    "type": "mean",
+                    "period": "5minute",
+                    "align": "middle"
                   }
                 },
                 {
                   "entity": "sensor.stiebel_eltron_wpf_7_puffersolltemperatur",
                   "name": "Puffer-Soll",
-                  "color": "#8e44ad",
-                  "yaxis_id": "temp",
+                  "color": "#42d6b1",
                   "float_precision": 1,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "temperature",
+                  "statistics": {
+                    "type": "mean",
+                    "period": "5minute",
+                    "align": "middle"
+                  }
+                },
+                {
+                  "entity": "sensor.stiebel_eltron_wpf_7_verdichter_aktiv",
+                  "name": "Verdichter",
+                  "color": "#8899bb",
+                  "float_precision": 0,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": "now",
+                  "stroke_width": 0,
+                  "yaxis_id": "on",
+                  "type": "area",
                   "curve": "stepline",
+                  "opacity": 0.14
+                }
+              ],
+              "yaxis": [
+                {
+                  "id": "temperature",
+                  "decimals": 0
+                },
+                {
+                  "id": "on",
+                  "min": 0,
+                  "max": 1,
+                  "show": false
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cards": [
+            {
+              "type": "heading",
+              "heading": "Hydraulik · 24 h",
+              "heading_style": "title",
+              "icon": "mdi:chart-line"
+            },
+            {
+              "type": "custom:apexcharts-card",
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "graph_span": "24h",
+              "update_interval": "2min",
+              "apex_config": {
+                "chart": {
+                  "height": 246,
+                  "toolbar": {
+                    "show": false
+                  }
+                },
+                "legend": {
+                  "show": true,
+                  "fontSize": "11px",
+                  "itemMargin": {
+                    "horizontal": 5
+                  }
+                },
+                "grid": {
+                  "strokeDashArray": 3
+                },
+                "noData": {
+                  "text": "Noch keine Messwerte"
+                },
+                "xaxis": {
+                  "labels": {
+                    "format": "HH:mm"
+                  }
+                },
+                "annotations": {
+                  "yaxis": [
+                    {
+                      "y": 0.75,
+                      "yAxisIndex": 0,
+                      "borderColor": "#fbbf24",
+                      "strokeDashArray": 4,
+                      "label": {
+                        "text": "0,75 unter Last",
+                        "style": {
+                          "background": "#fbbf24",
+                          "color": "#17202a"
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              "header": {
+                "show": false,
+                "show_states": false
+              },
+              "series": [
+                {
+                  "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_volumenstrom",
+                  "name": "Durchfluss (m³/h)",
+                  "color": "#53beff",
+                  "float_precision": 3,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "flow",
+                  "statistics": {
+                    "type": "mean",
+                    "period": "5minute",
+                    "align": "middle"
+                  }
+                },
+                {
+                  "entity": "sensor.utility_room_stiebel_eltron_wpf_7_wilo_forderhohe",
+                  "name": "Förderhöhe (m)",
+                  "color": "#42d6b1",
+                  "float_precision": 2,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "head",
+                  "statistics": {
+                    "type": "mean",
+                    "period": "5minute",
+                    "align": "middle"
+                  }
+                }
+              ],
+              "yaxis": [
+                {
+                  "id": "flow",
+                  "min": 0,
+                  "max": "~0.9",
+                  "decimals": 2
+                },
+                {
+                  "id": "head",
+                  "min": 0,
+                  "max": "~4",
+                  "decimals": 1,
+                  "opposite": true
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cards": [
+            {
+              "type": "heading",
+              "heading": "Effizienz · 24 h",
+              "heading_style": "title",
+              "icon": "mdi:chart-line"
+            },
+            {
+              "type": "custom:apexcharts-card",
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "graph_span": "24h",
+              "update_interval": "2min",
+              "apex_config": {
+                "chart": {
+                  "height": 246,
+                  "toolbar": {
+                    "show": false
+                  }
+                },
+                "legend": {
+                  "show": true,
+                  "fontSize": "11px",
+                  "itemMargin": {
+                    "horizontal": 5
+                  }
+                },
+                "grid": {
+                  "strokeDashArray": 3
+                },
+                "noData": {
+                  "text": "Noch keine Messwerte"
+                },
+                "xaxis": {
+                  "labels": {
+                    "format": "HH:mm"
+                  }
+                }
+              },
+              "header": {
+                "show": false,
+                "show_states": false
+              },
+              "series": [
+                {
+                  "entity": "sensor.utility_room_stiebel_eltron_wpf_7_warmeleistung_live",
+                  "name": "Wärme (kW)",
+                  "color": "#ff9256",
+                  "float_precision": 2,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "power",
+                  "statistics": {
+                    "type": "mean",
+                    "period": "5minute",
+                    "align": "middle"
+                  }
+                },
+                {
+                  "entity": "sensor.stiebel_eltron_wpf_7_elektrische_leistung_anzeige",
+                  "name": "Strom (kW)",
+                  "color": "#ffc857",
+                  "float_precision": 2,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "power",
+                  "statistics": {
+                    "type": "mean",
+                    "period": "5minute",
+                    "align": "middle"
+                  },
+                  "transform": "return x === null || !Number.isFinite(Number(x)) ? null : Number(x) / 1000;"
+                },
+                {
+                  "entity": "sensor.stiebel_eltron_wpf_7_geschatzter_cop",
+                  "name": "COP",
+                  "color": "#42d6b1",
+                  "float_precision": 2,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "cop",
                   "group_by": {
                     "func": "avg",
-                    "duration": "30min"
+                    "duration": "5min",
+                    "fill": "null"
+                  }
+                }
+              ],
+              "yaxis": [
+                {
+                  "id": "power",
+                  "min": 0,
+                  "decimals": 1
+                },
+                {
+                  "id": "cop",
+                  "min": 0,
+                  "max": "~4",
+                  "opposite": true,
+                  "decimals": 1
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cards": [
+            {
+              "type": "heading",
+              "heading": "Tagesbilanz · 30 Tage",
+              "heading_style": "title",
+              "icon": "mdi:chart-line"
+            },
+            {
+              "type": "custom:apexcharts-card",
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "graph_span": "30d",
+              "update_interval": "15min",
+              "apex_config": {
+                "chart": {
+                  "height": 246,
+                  "toolbar": {
+                    "show": false
+                  }
+                },
+                "legend": {
+                  "show": true,
+                  "fontSize": "11px",
+                  "itemMargin": {
+                    "horizontal": 5
+                  }
+                },
+                "grid": {
+                  "strokeDashArray": 3
+                },
+                "noData": {
+                  "text": "Noch keine Messwerte"
+                },
+                "xaxis": {
+                  "labels": {
+                    "format": "dd.MM."
+                  }
+                }
+              },
+              "header": {
+                "show": false,
+                "show_states": false
+              },
+              "series": [
+                {
+                  "entity": "sensor.wpf7_bilanz",
+                  "name": "Strom (kWh)",
+                  "color": "#ffc857",
+                  "float_precision": 2,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 0,
+                  "yaxis_id": "energy",
+                  "type": "column",
+                  "opacity": 0.6,
+                  "data_generator": "return (entity.attributes.tage || []).map(row => [Number(row.zeit) + 43200000, row.strom]);"
+                },
+                {
+                  "entity": "sensor.wpf7_bilanz",
+                  "name": "Tages-AZ",
+                  "color": "#42d6b1",
+                  "float_precision": 2,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "yaxis_id": "az",
+                  "data_generator": "return (entity.attributes.tage || []).map(row => [Number(row.zeit) + 43200000, row.az]);",
+                  "curve": "straight"
+                }
+              ],
+              "span": {
+                "end": "day",
+                "offset": "-1d"
+              },
+              "yaxis": [
+                {
+                  "id": "energy",
+                  "min": 0,
+                  "decimals": 0
+                },
+                {
+                  "id": "az",
+                  "min": 0,
+                  "max": "~4",
+                  "opposite": true,
+                  "decimals": 1
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "type": "grid",
+          "cards": [
+            {
+              "type": "heading",
+              "heading": "Heizkurve · 7 Tage",
+              "heading_style": "title",
+              "icon": "mdi:chart-line"
+            },
+            {
+              "type": "custom:apexcharts-card",
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "graph_span": "7d",
+              "update_interval": "15min",
+              "apex_config": {
+                "chart": {
+                  "height": 246,
+                  "toolbar": {
+                    "show": false
+                  }
+                },
+                "legend": {
+                  "show": true,
+                  "fontSize": "11px",
+                  "itemMargin": {
+                    "horizontal": 5
+                  }
+                },
+                "grid": {
+                  "strokeDashArray": 3
+                },
+                "noData": {
+                  "text": "Noch keine Messwerte"
+                },
+                "xaxis": {
+                  "labels": {
+                    "format": "dd.MM."
+                  }
+                }
+              },
+              "header": {
+                "show": false,
+                "show_states": false
+              },
+              "series": [
+                {
+                  "entity": "sensor.stiebel_eltron_wpf_7_wp_vorlauf_ist",
+                  "name": "Vorlauf",
+                  "color": "#ff9256",
+                  "float_precision": 1,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "group_by": {
+                    "func": "avg",
+                    "duration": "30min",
+                    "fill": "null"
+                  }
+                },
+                {
+                  "entity": "sensor.stiebel_eltron_wpf_7_rucklauf_ist_temperatur",
+                  "name": "Rücklauf",
+                  "color": "#53beff",
+                  "float_precision": 1,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "group_by": {
+                    "func": "avg",
+                    "duration": "30min",
+                    "fill": "null"
+                  }
+                },
+                {
+                  "entity": "sensor.stiebel_eltron_wpf_7_puffersolltemperatur",
+                  "name": "Puffer-Soll",
+                  "color": "#42d6b1",
+                  "float_precision": 1,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "group_by": {
+                    "func": "avg",
+                    "duration": "30min",
+                    "fill": "null"
+                  }
+                },
+                {
+                  "entity": "sensor.stiebel_eltron_wpf_7_aussentemperatur",
+                  "name": "Außen",
+                  "color": "#ba9cf8",
+                  "float_precision": 1,
+                  "show": {
+                    "legend_value": false
+                  },
+                  "extend_to": false,
+                  "stroke_width": 2,
+                  "group_by": {
+                    "func": "avg",
+                    "duration": "30min",
+                    "fill": "null"
                   }
                 }
               ]
@@ -1026,6 +1788,21 @@
                 "rows": 1
               },
               "name": "Strom Monat"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_durchfluss_zuletzt",
+              "primary": "Durchfluss unter Last",
+              "secondary": "{% set v = states('sensor.wpf7_durchfluss_zuletzt') %}{% set t = state_attr('sensor.wpf7_durchfluss_zuletzt','ende') | float(0) %}{% set minutes = state_attr('sensor.wpf7_durchfluss_zuletzt','minuten') | int(0) %}{% set valid = is_number(v) and minutes > 0 and 0 <= as_timestamp(now()) - t < 43200 %}{% if valid %}Ø {{ ('%.3f' % (v | float)) | replace('.', ',') }} m³/h · {{ minutes }} min bis {{ t | timestamp_custom('%H:%M') }}{% else %}Noch kein vollständiger 5-Minuten-Wert{% endif %}",
+              "icon": "mdi:chart-timeline-variant",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": 1
+              },
+              "color": "{% set v = states('sensor.wpf7_durchfluss_zuletzt') %}{% set t = state_attr('sensor.wpf7_durchfluss_zuletzt','ende') | float(0) %}{% set minutes = state_attr('sensor.wpf7_durchfluss_zuletzt','minuten') | int(0) %}{% set valid = is_number(v) and minutes > 0 and 0 <= as_timestamp(now()) - t < 43200 %}{{ 'amber' if valid and v | float < 0.75 else 'blue' if valid else 'blue-grey' }}"
             }
           ]
         },
@@ -1190,6 +1967,44 @@
               "name": "Durchfluss-Alarm (< 0,75 m³/h)"
             },
             {
+              "type": "custom:mushroom-template-card",
+              "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig",
+              "primary": "Aktiver Durchflussalarm",
+              "secondary": "{% set h = states('sensor.utility_room_stiebel_eltron_wpf_7_wilo_sollwert') | float(none) %}{% if is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz','off') %}Schutz ausgeschaltet{% elif not is_state('input_boolean.wpf7_wilo_mindestdurchfluss_schutz','on') %}Schutzstatus fehlt{% elif not is_state('binary_sensor.wpf7_wilo_bereit','on') or h is not number %}Förderhöhe nicht steuerbar{% elif h >= 3.45 %}Anhebung ausgeschöpft · {{ ('%.1f' % h) | replace('.', ',') }} m Soll{% else %}Automatische Anhebung bis 3,5 m möglich{% endif %}",
+              "icon": "mdi:waves-arrow-down",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": "auto"
+              },
+              "color": "red",
+              "visibility": [
+                {
+                  "condition": "state",
+                  "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_durchfluss_zu_niedrig",
+                  "state": "on"
+                }
+              ],
+              "multiline_secondary": true
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.wpf7_durchflussreserve",
+              "primary": "Reserve unter Last",
+              "secondary": "{% set v = states('sensor.wpf7_durchflussreserve') %}{{ (('%.3f' % (v | float)) | replace('.', ',')) ~ ' m³/h' if is_number(v) else 'Keine aktuelle Lastmessung' }}",
+              "icon": "mdi:waves-arrow-right",
+              "tap_action": {
+                "action": "more-info"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": 1
+              },
+              "color": "{{ 'amber' if states('sensor.wpf7_durchflussreserve') | float(0) < 0 else 'blue-grey' }}"
+            },
+            {
               "type": "tile",
               "entity": "input_boolean.wpf7_wilo_standby_absenkung",
               "grid_options": {
@@ -1254,7 +2069,7 @@
             },
             {
               "type": "markdown",
-              "content": "**Funktionsweise:**\n- **Schutz:** Hebt Förderhöhe sofort um `+0,5 m` (max. `3,5 m`) an, falls bei WP-Betrieb `< 0,75 m³/h` anliegen (WPF-7-Min.: `0,70 m³/h`).\n- **Standby-Absenkung:** Hebt **30 s vor Verdichterstart** über das Signal *Quellenpumpe* sofort auf Betriebs-Sollwert an und senkt erst nach Ablauf der Nachlaufzeit ab.",
+              "content": "**Automatische Förderhöhe**\n- **Durchfluss** unter 0,75 m³/h für 15 s bei laufender WP löst eine Warnung aus. Mit aktivem Schutz und aktuellen Werten fordert HA in Druckregelung +0,5 m an, bis maximal 3,5 m.\n- **Standby-Absenkung** reagiert auf erkannten Bedarf. Ein fester Vorlauf zum Verdichterstart ist nicht garantiert. Der Nachlauf beginnt bei bestätigtem Leerlauf.",
               "grid_options": {
                 "columns": 12
               }
@@ -1274,7 +2089,8 @@
             {
               "type": "custom:apexcharts-card",
               "grid_options": {
-                "columns": "full"
+                "columns": "full",
+                "rows": "auto"
               },
               "header": {
                 "show": true,
@@ -1460,6 +2276,117 @@
           "cards": [
             {
               "type": "heading",
+              "heading": "Regelung & Sollwerte",
+              "heading_style": "title",
+              "icon": "mdi:tune-variant"
+            },
+            {
+              "type": "tile",
+              "entity": "select.stiebel_eltron_wpf_7_betriebsmodus_auswahl",
+              "grid_options": {
+                "columns": 12,
+                "rows": 2
+              },
+              "name": "Betriebsmodus",
+              "features": [
+                {
+                  "type": "select-options"
+                }
+              ],
+              "features_position": "bottom"
+            },
+            {
+              "type": "tile",
+              "entity": "input_boolean.wpf7_raumfuehrung",
+              "grid_options": {
+                "columns": 12,
+                "rows": 1
+              },
+              "name": "Raumführung",
+              "features": [
+                {
+                  "type": "toggle"
+                }
+              ],
+              "features_position": "inline"
+            },
+            {
+              "type": "tile",
+              "entity": "select.utility_room_stiebel_eltron_wpf_7_sg_ready_zustand",
+              "grid_options": {
+                "columns": 12,
+                "rows": 2
+              },
+              "name": "SG Ready",
+              "features": [
+                {
+                  "type": "select-options"
+                }
+              ],
+              "features_position": "bottom"
+            },
+            {
+              "type": "tile",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_heizkurve",
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "name": "Heizkurve"
+            },
+            {
+              "type": "tile",
+              "entity": "sensor.stiebel_eltron_wpf_7_vorlauf_solltemperatur",
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "name": "Vorlauf-Soll"
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "input_boolean.wpf7_raumfuehrung_reset_pending",
+              "primary": "Rückstellung Raum",
+              "secondary": "{{ 'Offen' if is_state('input_boolean.wpf7_raumfuehrung_reset_pending','on') else 'Keine ausstehend' if is_state('input_boolean.wpf7_raumfuehrung_reset_pending','off') else 'Status fehlt' }}",
+              "icon": "mdi:timer-sand",
+              "tap_action": {
+                "action": "none"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{{ 'teal' if is_state('input_boolean.wpf7_raumfuehrung_reset_pending','off') else 'amber' }}",
+              "icon_tap_action": {
+                "action": "none"
+              }
+            },
+            {
+              "type": "custom:mushroom-template-card",
+              "entity": "input_boolean.wpf7_wilo_reset_pending",
+              "primary": "Rückstellung Wilo",
+              "secondary": "{{ 'Offen' if is_state('input_boolean.wpf7_wilo_reset_pending','on') else 'Keine ausstehend' if is_state('input_boolean.wpf7_wilo_reset_pending','off') else 'Status fehlt' }}",
+              "icon": "mdi:timer-sand",
+              "tap_action": {
+                "action": "none"
+              },
+              "grid_options": {
+                "columns": 6,
+                "rows": 1
+              },
+              "color": "{{ 'teal' if is_state('input_boolean.wpf7_wilo_reset_pending','off') else 'amber' }}",
+              "icon_tap_action": {
+                "action": "none"
+              }
+            }
+          ],
+          "column_span": 3
+        },
+        {
+          "type": "grid",
+          "cards": [
+            {
+              "type": "heading",
               "heading": "Kältekreis (R410A)",
               "heading_style": "title",
               "icon": "mdi:snowflake-thermometer"
@@ -1483,22 +2410,34 @@
               "name": "Kondensationstemp."
             },
             {
-              "type": "tile",
+              "type": "custom:mushroom-template-card",
               "entity": "sensor.utility_room_stiebel_eltron_wpf_7_verflussiger_gradigkeit",
+              "primary": "Grädigkeit",
+              "secondary": "{% if is_number(states('sensor.utility_room_stiebel_eltron_wpf_7_verflussiger_gradigkeit')) %}{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_verflussiger_gradigkeit') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' K' if is_number(v) else '–' }}{% elif is_state('binary_sensor.heizung_verdichter_lauft','off') and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell','on') %}Standby{% else %}Messung fehlt{% endif %}",
+              "icon": "mdi:thermometer-lines",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Verflüssiger-Grädigkeit"
+              "color": "cyan"
             },
             {
-              "type": "tile",
+              "type": "custom:mushroom-template-card",
               "entity": "sensor.utility_room_stiebel_eltron_wpf_7_heissgas_uberhitzung",
+              "primary": "Überhitzung",
+              "secondary": "{% if is_number(states('sensor.utility_room_stiebel_eltron_wpf_7_heissgas_uberhitzung')) %}{% set v = states('sensor.utility_room_stiebel_eltron_wpf_7_heissgas_uberhitzung') %}{{ (('%.1f' % (v | float)) | replace('.', ',')) ~ ' K' if is_number(v) else '–' }}{% elif is_state('binary_sensor.heizung_verdichter_lauft','off') and is_state('binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell','on') %}Standby{% else %}Messung fehlt{% endif %}",
+              "icon": "mdi:thermometer-lines",
+              "tap_action": {
+                "action": "more-info"
+              },
               "grid_options": {
                 "columns": 6,
                 "rows": 1
               },
-              "name": "Heißgas-Überhitzung"
+              "color": "cyan"
             },
             {
               "type": "tile",
@@ -1566,6 +2505,24 @@
               "icon": "mdi:electric-switch"
             },
             {
+              "type": "custom:mushroom-template-card",
+              "entity": "sensor.utility_room_stiebel_eltron_wpf_7_verdichter_rest_stillstandszeit",
+              "primary": "Reststillstand",
+              "secondary": "{% set src = expand('sensor.utility_room_stiebel_eltron_wpf_7_verdichter_rest_stillstandszeit') | first | default(none) %}{% set s = src.state | int(-1) if src is not none else -1 %}{% if s < 0 or not is_state('sensor.utility_room_stiebel_eltron_wpf_7_can_state','Läuft') or (s > 0 and (now() - src.last_reported).total_seconds() > 120) %}Messung fehlt{% elif s == 0 %}Keine Restzeit{% else %}{{ s // 60 }} min {{ '%02d' % (s % 60) }} s{% endif %}",
+              "icon": "mdi:timer-sand",
+              "tap_action": {
+                "action": "none"
+              },
+              "grid_options": {
+                "columns": 12,
+                "rows": 1
+              },
+              "color": "blue-grey",
+              "icon_tap_action": {
+                "action": "none"
+              }
+            },
+            {
               "type": "entities",
               "show_header_toggle": false,
               "state_color": true,
@@ -1573,6 +2530,22 @@
                 "columns": 12
               },
               "entities": [
+                {
+                  "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_relaisdaten_aktuell",
+                  "name": "Relaisdaten aktuell"
+                },
+                {
+                  "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_storungsdaten_aktuell",
+                  "name": "Störungsdaten aktuell"
+                },
+                {
+                  "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_reglerdaten_aktuell",
+                  "name": "Reglerdaten aktuell"
+                },
+                {
+                  "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_brennerdaten_aktuell",
+                  "name": "Brennerdaten aktuell"
+                },
                 {
                   "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_wp_verdichter_relais",
                   "name": "Verdichter (Bit 2+3)"
@@ -1611,10 +2584,6 @@
                 {
                   "entity": "sensor.utility_room_stiebel_eltron_wpf_7_heizstab_stufe_2_betriebsstunden",
                   "name": "Heizstab Stufe 2 gesamt"
-                },
-                {
-                  "entity": "sensor.utility_room_stiebel_eltron_wpf_7_verdichter_rest_stillstandszeit",
-                  "name": "Rest-Stillstandszeit"
                 },
                 {
                   "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_sommerbetrieb",
@@ -1724,7 +2693,8 @@
             {
               "type": "custom:apexcharts-card",
               "grid_options": {
-                "columns": "full"
+                "columns": "full",
+                "rows": "auto"
               },
               "header": {
                 "show": true,
@@ -1922,6 +2892,18 @@
                 "columns": 12
               },
               "entities": [
+                {
+                  "entity": "binary_sensor.utility_room_stiebel_eltron_wpf_7_sg_ready_eingriff_aktiv",
+                  "name": "SG Ready Eingriff aktiv"
+                },
+                {
+                  "entity": "sensor.wpf7_gesamtanforderung",
+                  "name": "Gesamtanforderung"
+                },
+                {
+                  "entity": "binary_sensor.wpf7_wilo_bereit",
+                  "name": "Förderhöhe steuerbar"
+                },
                 {
                   "entity": "automation.wpf_7_wilo_mindestdurchfluss_schutz",
                   "name": "Automation: Mindestdurchfluss-Schutz"

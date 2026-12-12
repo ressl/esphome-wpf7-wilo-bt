@@ -142,6 +142,10 @@ wilo_bt:
   flow_rate:
     id: wilo_flow_rate
     name: "Wilo Volumenstrom"
+    on_value:
+      then:
+        - lambda: |-
+            if (requestManagerStarted) checkLowFlowGuard();
 
   differential_pressure:
     name: "Wilo Förderhöhe"

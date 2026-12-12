@@ -27,7 +27,7 @@ std::vector<uint8_t> hex_to_bytes(const std::string &hex) {
 }
 
 void assert_near(double actual, double expected, double tol) {
-  if (std::fabs(actual - expected) > tol) {
+  if (!std::isfinite(actual) || std::fabs(actual - expected) > tol) {
     std::cerr << "Expected " << expected << " +- " << tol << ", got " << actual << "\n";
     assert(false);
   }
@@ -115,6 +115,48 @@ void test_query_and_write_frames() {
   assert(parse_wilo_envelope(f_write_idx.data(), f_write_idx.size(), &env));
   assert(parse_coap_message(env.payload.data(), env.payload.size(), &coap));
   assert(coap.uri_path == "0079/i3");
+}
+
+void test_complete_notifications() {
+  using namespace wilo_protocol;
+  using Result = NotificationReceiver::Result;
+  NotificationReceiver rx;
+  WiloEnvelope env;
+  auto feed = [&](const std::string &hex, uint32_t now) {
+    auto bytes = hex_to_bytes(hex);
+    return rx.feed(bytes.data(), bytes.size(), now, &env);
+  };
+
+  // The ATT boundary can bisect even the four-byte Wilo header.
+  assert(feed("1f03", 1) == Result::MORE);
+  assert(feed("0600624400", 2) == Result::MORE);
+  assert(feed("010079", 3) == Result::COMPLETE);
+  assert(bytes_to_hex(env.payload.data(), env.payload.size()) == "624400010079");
+
+  // Framed segments carry their own lengths and are local to each channel.
+  assert(feed("1f0202006244", 4) == Result::MORE);
+  assert(feed("010302000613", 5) == Result::COMPLETE);
+  assert(feed("1f0102000001", 6) == Result::MORE);
+  assert(feed("1f0002000079", 7) == Result::COMPLETE);
+  assert(env.channel == WILO_CHANNEL_COAP && env.version == 3 && env.declared_length == 6);
+  CoapMessage response;
+  assert(parse_coap_message(env.payload.data(), env.payload.size(), &response));
+  assert(response.answers(KEY_SETPOINT_NORM));
+  assert(!response.answers(KEY_CONTROL_MODE));
+  response.code = 0;  // Empty ACK is not a successful response.
+  assert(!response.answers(KEY_SETPOINT_NORM));
+
+  assert(feed("1f0002000079", 8) == Result::INVALID);
+  assert(feed("1f0202006244", 9) == Result::MORE);
+  assert(feed("1f00040000010079", 2009) == Result::INVALID);  // timed out
+  assert(feed("1f0301000102", 2010) == Result::INVALID);     // trailing data
+  assert(feed("1f0202006244", 2011) == Result::MORE);
+  rx.clear();  // connection closed
+  assert(feed("1f00040000010079", 2012) == Result::INVALID);
+  for (const auto &hex : {"40010001e0ffff", "400100010efef3", "40010001ff"}) {
+    auto bytes = hex_to_bytes(hex);
+    assert(!parse_coap_message(bytes.data(), bytes.size(), &response));
+  }
 }
 
 void test_coap_sequence_00ff_regression() {
@@ -221,6 +263,30 @@ void test_real_live_and_config_decoding() {
   // Dynamic Adapt (mode 40, scale 0.0) must fail cleanly
   assert(!encode_physical_setpoint(2.50, 40, scale_map, &min_map, &max_map, &raw_sp));
 
+  // The speed scale is in RPM, never metres. Limit maps are required for both controls.
+  assert(!compute_physical_setpoint(8192, 1, scale_map, &phys_sp));
+  assert(!compute_physical_setpoint(WILO_INVALID_U32, 8, scale_map, &phys_sp));
+  assert(!encode_physical_setpoint(2.0, 1, scale_map, &min_map, &max_map, &raw_sp));
+  assert(!encode_physical_setpoint(2.0, 8, scale_map, nullptr, &max_map, &raw_sp));
+  assert(encode_percent_setpoint(0, 1, &min_map, &max_map, &raw_sp) && raw_sp == 2731);
+  assert(encode_percent_setpoint(50, 8, &min_map, &max_map, &raw_sp) && raw_sp == 8192);
+  assert(!encode_percent_setpoint(50, 40, &min_map, &max_map, &raw_sp));
+  assert(!encode_percent_setpoint(50, 9, &min_map, &max_map, &raw_sp));  // no entry
+  assert(!encode_percent_setpoint(50, 10, &max_map, &min_map, &raw_sp));
+  assert(!encode_percent_setpoint(NAN, 10, &min_map, &max_map, &raw_sp));
+
+  // A delayed pressure write must never turn into a speed command.
+  const QueuedSetpoint queued{8, 8192};
+  CborValue current;
+  current.type = CborValue::Type::UNSIGNED;
+  current.unsigned_value = 8;
+  assert(queued.applicable(&current, &min_map, &max_map));
+  assert(!queued.applicable(nullptr, &min_map, &max_map));
+  assert(!queued.applicable(&current, &min_map, nullptr));
+  assert(!queued.applicable(&current, &min_map, &min_map));  // new max below 8192
+  current.unsigned_value = 1;
+  assert(!queued.applicable(&current, &min_map, &max_map));
+
   // Control mode roundtrip
   assert(control_mode_to_string(8) == "Constant Pressure (dp-c)");
   uint16_t mode_id = 0;
@@ -272,15 +338,98 @@ void test_failure_detail_and_compact_json() {
   assert(compact.front() == '{' && compact.back() == '}');
 }
 
+void test_control_order_and_rollover() {
+  using namespace wilo_protocol;
+  struct Frame { Priority priority; unsigned id; };
+  std::deque<Frame> frames;
+  enqueue(frames, Frame{Priority::BACKGROUND, 5});
+  enqueue(frames, Frame{Priority::WRITE, 1});
+  enqueue(frames, Frame{Priority::READBACK, 3});
+  enqueue(frames, Frame{Priority::WRITE, 2});
+  enqueue(frames, Frame{Priority::READBACK, 4});
+  for (size_t i = 0; i < frames.size(); ++i) assert(frames[i].id == i + 1);
+
+  Timer timer;
+  assert(!timer.expired(0) && !timer.waiting(0));
+  timer.arm(UINT32_MAX - 4, 5);
+  assert(timer.waiting(UINT32_MAX) && timer.expired(0));
+  timer.clear();
+  assert(!timer.expired(1));
+
+  ModeChange change;
+  change.begin(8);
+  change.begin(1);
+  assert(change.locked());
+  assert(!change.finish(true, 0, 15000));
+  change.observe(1);  // a response before the final ACK does not unlock writes
+  assert(change.locked());
+  assert(change.finish(true, 1, 15000));
+  change.observe(8);
+  assert(change.locked());
+  change.observe(1);
+  assert(!change.locked());
+  change.begin(40);
+  assert(change.finish(false, 3, 15000) && !change.locked());
+  change.begin(10);
+  assert(change.finish(true, 100, 15000));
+  assert(change.confirmation.expired(15100));
+}
+
+void test_register_cache() {
+  using namespace wilo_protocol;
+  RegisterCache cache;
+  auto number = [](uint64_t n) {
+    CborValue value;
+    value.type = CborValue::Type::UNSIGNED;
+    value.unsigned_value = n;
+    return value;
+  };
+  CborValue alarms;
+  alarms.type = CborValue::Type::ARRAY;
+  assert(cache.update({KEY_ACTIVE_ALARMS}, alarms, 1, 0));
+  assert(cache.find(KEY_ACTIVE_ALARMS));  // an empty list is a valid all-clear
+  alarms.array_values.emplace_back();    // null is not an alarm ID
+  assert(cache.update({KEY_ACTIVE_ALARMS}, alarms, 2, 0));
+  assert(!cache.find(KEY_ACTIVE_ALARMS));
+
+  const std::vector<uint16_t> pair{KEY_ACTUAL_FLOW, KEY_ELECTRICAL_POWER};
+  CborValue batch;
+  batch.type = CborValue::Type::MAP;
+  batch.map_values.emplace_back(number(KEY_ACTUAL_FLOW), number(0x80000000ULL));
+  batch.map_values.emplace_back(number(KEY_ELECTRICAL_POWER), number(32));
+  assert(cache.update(pair, batch, 1, 0));
+  assert(cache.find(KEY_ACTUAL_FLOW)->unsigned_value == 0x80000000ULL);
+  batch.map_values.pop_back();
+  batch.map_values.emplace_back(number(KEY_DEVICE_NAME), number(12));
+  assert(cache.update(pair, batch, 2, 1));
+  assert(!cache.find(KEY_ELECTRICAL_POWER) && !cache.find(KEY_DEVICE_NAME));
+  assert(cache.update({KEY_ACTUAL_FLOW}, number(WILO_INVALID_U32), 3, 2));
+  assert(!cache.find(KEY_ACTUAL_FLOW));
+  assert(!cache.update({KEY_ACTUAL_FLOW}, number(12), 2, 3));  // older response
+  assert(cache.update({KEY_ACTUAL_FLOW}, number(123), 4, 100));
+  assert(cache.update({KEY_MOTOR_SPEED}, number(42), 5, 14999));
+  assert(cache.expire(15100, 15000));
+  assert(!cache.find(KEY_ACTUAL_FLOW) && cache.find(KEY_MOTOR_SPEED));
+  cache.invalidate(KEY_CONTROL_MODE, 8);
+  assert(!cache.update({KEY_CONTROL_MODE}, number(1), 7, 16000));
+  assert(cache.update({KEY_CONTROL_MODE}, number(10), 9, 16100));
+  cache.clear();
+  assert(cache.values().empty());
+  assert(cache.update({KEY_CONTROL_MODE}, number(1), 1, 0));
+}
+
 }  // namespace
 
 int main() {
   test_bootstrap_and_auth_frames();
   test_query_and_write_frames();
+  test_complete_notifications();
   test_coap_sequence_00ff_regression();
   test_coap_404_error_handling();
   test_real_live_and_config_decoding();
   test_failure_detail_and_compact_json();
+  test_control_order_and_rollover();
+  test_register_cache();
   std::cout << "All wilo_protocol C++ unit tests passed!\n";
   return 0;
 }

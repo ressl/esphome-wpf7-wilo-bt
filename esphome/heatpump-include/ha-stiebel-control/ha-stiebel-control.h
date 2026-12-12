@@ -24,8 +24,10 @@
 #include "ElsterTable.h"
 #include "KElsterTable.h"
 #include "config.h"
+#include "wpf7_logic.h"
 #include "language_select.h"
 #include <driver/twai.h>
+#include <nvs.h>
 #include <sstream>
 #include <iomanip>
 #include <set>
@@ -242,11 +244,10 @@ static const size_t WRITABLE_SELECT_COUNT = sizeof(writableSelects) / sizeof(Wri
 // RUNTIME STATE TRACKING
 // ============================================================================
 
-// SG Ready state tracking (ressl 2.3.0)
-// State, baseline room setpoint and baseline mode live in ESPHome globals
-// (sg_state, sg_saved_room, sg_saved_mode in heatpump-include/sg_ready.yaml) and
-// survive a reboot, so a boost that is active during a reboot can be undone.
-static uint32_t sgLastApplyMs = 0;
+// Pending control operations are persisted by sgStore().
+static wpf7::Stamp sgLastApply;
+static wpf7::ManagerPair sgFeedback;
+static wpf7::Stamp sgLastAttempt;
 
 // Last operating mode read from the MANAGER (PROGRAMMSCHALTER), "" = not read yet
 static std::string hscLastProgrammschalter;
@@ -267,7 +268,7 @@ static std::set<std::string> discoveredWritableSelects;
 static std::unordered_map<std::string, unsigned long> nextRequestTime;
 
 // Track starting position for round-robin signal processing (prevents starvation)
-static int signalProcessingStartIndex = 0;
+static size_t signalProcessingStartIndex = 0;
 
 // Track sensor values for calculated sensors
 static float lastWpVorlaufIst = NAN;
@@ -276,62 +277,24 @@ static float lastVerdichterValue = NAN;
 static float lastHeissgasTemp = NAN;
 static float lastHighPressureBar = NAN;
 static uint16_t lastRelayMask = 0;
-static bool hasRelayMask = false;
+static wpf7::Stamp relaySample, supplySample, returnSample, pressureSample, hotGasSample;
+static wpf7::Stamp faultSample, burnerSample, modeSample, roomSample, nightSample;
+static wpf7::Stamp shellySample;
+static wpf7::FlowGuard flowGuard;
+static wpf7::ClockSnapshot clockSnapshot;
+static wpf7::Stamp lastClockPoll;
 
-// Official ComfortSoft 4.2.0 CWpmIStatusPage bitmask for SAMMEL_RELAISSTATUS (0x0a20)
-static constexpr uint16_t RELAY_BIT_DHC1            = 0x0001u;
-static constexpr uint16_t RELAY_BIT_DHC2            = 0x0002u;
-static constexpr uint16_t RELAY_MASK_VERDICHTER     = 0x000Cu; // Bits 2 & 3 (AreAllBitsSet(12))
-static constexpr uint16_t RELAY_BIT_WW_VENTIL       = 0x0010u;
-static constexpr uint16_t RELAY_BIT_HEIZKREISPUMPE  = 0x0020u;
-static constexpr uint16_t RELAY_BIT_PUFFERLADEPUMPE = 0x0040u;
-static constexpr uint16_t RELAY_BIT_QUELLENPUMPE    = 0x0100u;
-static constexpr uint16_t RELAY_BIT_KUEHLEN         = 0x0200u;
-
-inline bool relaisVerdichterOn(uint16_t v)
-{
-    return (v & RELAY_MASK_VERDICHTER) == RELAY_MASK_VERDICHTER;
-}
-
-// ressl 2.9.0: R410A saturation temperature (degC) from gauge pressure (bar).
-// Fit to NIST Chemistry WebBook R410A (0..65 degC, max error 0.015 degC), P_abs = P_gauge + 1.01325 bar.
-inline float r410aCondensingTempC(float pressureBarGauge)
-{
-    if (std::isnan(pressureBarGauge) || pressureBarGauge < 0.5f || pressureBarGauge > 48.0f) {
-        return NAN;
-    }
-    double lp = std::log((double)pressureBarGauge + 1.01325);
-    double t = -48.038088 + lp * (15.509594 + lp * (3.389605 + lp * 0.128850));
-    return static_cast<float>(t);
-}
-
-// Track date/time component values
-static int lastJahr = -1;
-static int lastMonat = -1;
-static int lastTag = -1;
-static int lastStunde = -1;
-static int lastMinute = -1;
-static int lastSekunde = -1;
-
+// Clock fields are staged in clockSnapshot until both rollover checks pass.
 // Scheduled update times for calculated sensors (milliseconds)
 static unsigned long nextDeltaTUpdate = 0;
 static unsigned long nextCompressorUpdate = 0;
-static unsigned long nextDateTimeUpdate = 0;
+
 static unsigned long nextBetriebsartUpdate = 0;
 static unsigned long nextCanDiagUpdate = 0;
 static unsigned long nextCOPUpdate = 0;
-static unsigned long nextLowFlowCheck = 0;
-static unsigned long lowFlowSinceMs = 0;
 
-// COP estimation & flow-protection constants for WPF 7 + Wilo Stratos PICO (2.9.0)
-// Live Wilo flow (0x08FE) is used whenever BLE is connected; fallback 0.90 m³/h matches 2.5 m setpoint.
-static constexpr float FALLBACK_FLOW_RATE_M3H      = 0.90f;   // m³/h fallback if Wilo BLE temporarily offline
-static constexpr float COMPRESSOR_POWER_THRESHOLD  = 200.0f;  // W — fallback threshold if CAN relay not yet received
-static constexpr float COMPRESSOR_OVERRIDE_POWER_W = 350.0f;  // W — immediate start detection before next 30s relay poll
-static constexpr float WATER_FACTOR                = 1.163f;  // kWh/(m³·K) — specific heat of water
-static constexpr float WPF7_MIN_FLOW_WARN_M3H      = 0.75f;   // m³/h warn threshold (WPF 7 datasheet min = 0.70 m³/h)
-static constexpr float WPF7_MIN_FLOW_CLEAR_M3H     = 0.78f;   // m³/h clear threshold (hysteresis)
-static constexpr unsigned long WPF7_LOW_FLOW_DEBOUNCE_MS = 15000UL;
+// Nominal flow is used only when the pump has no usable live measurement.
+static constexpr float FALLBACK_FLOW_RATE_M3H = 0.90f;
 
 // UID cache to avoid repeated string operations on every signal update
 static std::unordered_map<std::string, std::string> uidCache;
@@ -380,13 +343,13 @@ struct CanIdBytes {
 CanIdBytes generate_read_id(unsigned short can_id)
 {
     uint8_t address = (can_id & 0x780) / 8;
-    return {static_cast<uint8_t>((address & 0xF0) + 1), static_cast<uint8_t>(can_id & 7)};
+    return {static_cast<uint8_t>((address & 0xF0) + 1), static_cast<uint8_t>(can_id & 0x7f)};
 }
 
 CanIdBytes generate_write_id(unsigned short can_id)
 {
     uint8_t address = (can_id & 0x780) / 8;
-    return {static_cast<uint8_t>(address & 0xF0), static_cast<uint8_t>(can_id & 7)};
+    return {static_cast<uint8_t>(address & 0xF0), static_cast<uint8_t>(can_id & 0x7f)};
 }
 
 // ----------------------------------------------------------------------------
@@ -525,8 +488,9 @@ const ElsterIndex *processCanMessage(const std::vector<uint8_t> &msg, uint32_t c
     return ei;
 }
 
-void readSignal(const CanMember *cm, const ElsterIndex *ei)
+bool readSignal(const CanMember *cm, const ElsterIndex *ei)
 {
+    if (!ei || ei->Index == 0) return false;
     constexpr bool use_extended_id = false; // No use of extended ID
     const uint8_t IndexByte1 = static_cast<uint8_t>(ei->Index >> 8);
     const uint8_t IndexByte2 = static_cast<uint8_t>(ei->Index & 0xFF);
@@ -558,22 +522,25 @@ void readSignal(const CanMember *cm, const ElsterIndex *ei)
     snprintf(logmsg, sizeof(logmsg), "READ \"%s\" (0x%04x) FROM %s (0x%02x {0x%02x, 0x%02x}): %02x, %02x, %02x, %02x, %02x, %02x, %02x", ei->Name, ei->Index, cm->Name, (unsigned)cm->CanId, readId.first, readId.second, data[0], data[1], data[2], data[3], data[4], data[5], data[6]);
     ESP_LOGI("readSignal()", "%s", logmsg);
 
-    id(my_can).send_data(CanMembers[cm_pc].CanId, use_extended_id, data);
+    const auto err = id(my_can).send_data(CanMembers[cm_pc].CanId, use_extended_id, data);
+    if (err != esphome::canbus::ERROR_OK)
+        ESP_LOGW("CAN", "Send failed for %s (error %d)", ei->Name, int(err));
+    return err == esphome::canbus::ERROR_OK;
 }
 
-void readSignal(const CanMember *cm, const char *elsterName)
+bool readSignal(const CanMember *cm, const char *elsterName)
 {
-    readSignal(cm, GetElsterIndex(elsterName));
-    return;
+    return readSignal(cm, GetElsterIndex(elsterName));
 }
 
-void writeSignal(const CanMember *cm, const ElsterIndex *ei, const char *&str)
+bool writeSignal(const CanMember *cm, const ElsterIndex *ei, const char *&str)
 {
+    if (!ei || ei->Index == 0 || !str) return false;
     bool use_extended_id = false;
     int writeValue = TranslateString(str, ei->Type);
-    if (writeValue == -1) {
+    if (writeValue == -1 || *str != '\0') {
         ESP_LOGW("writeSignal()", "TranslateString failed for \"%s\" (input: \"%s\") — refusing to write", ei->Name, str);
-        return;
+        return false;
     }
     uint8_t IndexByte1 = static_cast<uint8_t>(ei->Index >> 8);
     uint8_t IndexByte2 = static_cast<uint8_t>(ei->Index & 0xFF);
@@ -607,14 +574,16 @@ void writeSignal(const CanMember *cm, const ElsterIndex *ei, const char *&str)
              data[0], data[1], data[2], data[3], data[4], data[5], data[6]);
     ESP_LOGI("writeSignal()", "%s", logmsg);
 
-    id(my_can).send_data(CanMembers[cm_pc].CanId, use_extended_id, data);
+    const auto err = id(my_can).send_data(CanMembers[cm_pc].CanId, use_extended_id, data);
+    if (err != esphome::canbus::ERROR_OK)
+        ESP_LOGW("CAN", "Send failed for %s (error %d)", ei->Name, int(err));
+    return err == esphome::canbus::ERROR_OK;
 }
 
-void writeSignal(const CanMember *cm, const char *elsterName, const char *str)
+bool writeSignal(const CanMember *cm, const char *elsterName, const char *str)
 {
     const char* strCopy = str;  // Create a non-const pointer we can pass by reference
-    writeSignal(cm, GetElsterIndex(elsterName), strCopy);
-    return;
+    return writeSignal(cm, GetElsterIndex(elsterName), strCopy);
 }
 
 // Unified function to publish MQTT discovery for calculated sensors
@@ -885,94 +854,46 @@ void publishAllWritableSelectDiscoveries(bool forceRepublish = false) {
 // MQTT datetime discovery is not supported by Home Assistant.
 // ============================================================================
 
-void publishDate()
+// All clock fields are queried serially in one round. The repeated day and
+// minute detect date and hour rollovers while requests are in flight.
+static bool pollClock(uint32_t now)
 {
-    // Publish discovery (only once - cached)
+    if (clockSnapshot.timedOut(now)) clockSnapshot.reset();
+    if (clockSnapshot.request.valid) return false;
+    if (!clockSnapshot.started.valid) {
+        if (lastClockPoll.valid && !lastClockPoll.expire(now, CALC_DATETIME_FREQUENCY * 1000UL))
+            return false;
+        lastClockPoll.mark(now);
+    }
+    if (readSignal(&CanMembers[cm_manager], clockSnapshot.next()))
+        clockSnapshot.sent(now);
+    else
+        clockSnapshot.reset();
+    return true;
+}
+
+static void receiveClock(const char *field, const std::string &value)
+{
+    char *end = nullptr;
+    const long n = strtol(value.c_str(), &end, 10);
+    if (end == value.c_str() || *end != '\0') return;
+    const bool wasReading = clockSnapshot.started.valid;
+    if (!clockSnapshot.accept(field, int(n), millis())) {
+        // Move the next round away from a recurring minute rollover.
+        if (wasReading && !clockSnapshot.started.valid) lastClockPoll.mark(millis() - 30000U);
+        return;
+    }
+
+    char date[16], time[16];
+    snprintf(date, sizeof(date), "20%02d-%02d-%02d", clockSnapshot.year, clockSnapshot.month, clockSnapshot.day);
+    snprintf(time, sizeof(time), "%02d:%02d:%02d", clockSnapshot.hour, clockSnapshot.minute, clockSnapshot.second);
     publishCalculatedSensorDiscovery(calculatedSensors[0]);
-    
-    // Validate that all values have been received
-    if (lastJahr < 0 || lastMonat < 0 || lastTag < 0) {
-        ESP_LOGW("CALC", "Cannot publish date: sensors not initialized (Jahr=%d, Monat=%d, Tag=%d)", 
-                 lastJahr, lastMonat, lastTag);
-        return;
-    }
-    
-    int ijahr = lastJahr;
-    int imonat = lastMonat;
-    int itag = lastTag;
-    
-    // Log raw values for debugging
-    // ESP_LOGD("CALC", "Date values: Jahr=%d, Monat=%d, Tag=%d", ijahr, imonat, itag);
-    
-    // Validate ranges
-    if (ijahr < 0 || ijahr > 99 || imonat < 1 || imonat > 12 || itag < 1 || itag > 31) {
-        ESP_LOGW("CALC", "Date values out of range: Jahr=%d, Monat=%d, Tag=%d", ijahr, imonat, itag);
-        return;
-    }
-    
-    // Format date components
-    std::string jahr = (ijahr < 10) ? "0" + std::to_string(ijahr) : std::to_string(ijahr);
-    std::string monat = (imonat < 10) ? "0" + std::to_string(imonat) : std::to_string(imonat);
-    std::string tag = (itag < 10) ? "0" + std::to_string(itag) : std::to_string(itag);
-    
-    std::string datumStr = "20" + jahr + "-" + monat + "-" + tag;
-    
-    // Publish state to MQTT
-    const char* stateTopic = "heatingpump/calculated/date/state";
-    hscMqttPublish(stateTopic, datumStr.c_str(), datumStr.length(), true);
-    
-    // Update native ESPHome sensor
-    if (id(datum).state != datumStr) {
-        id(datum).publish_state(datumStr);
-    }
-    
-    ESP_LOGI("CALC", "Published date: %s (Jahr=%d, Monat=%d, Tag=%d)", datumStr.c_str(), ijahr, imonat, itag);
-}
-
-void publishTime()
-{
-    // Publish discovery (only once - cached)
     publishCalculatedSensorDiscovery(calculatedSensors[1]);
-    
-    // Validate that all values have been received
-    if (lastStunde < 0 || lastMinute < 0 || lastSekunde < 0) {
-        ESP_LOGW("CALC", "Cannot publish time: sensors not initialized (Stunde=%d, Minute=%d, Sekunde=%d)", 
-                 lastStunde, lastMinute, lastSekunde);
-        return;
-    }
-    
-    int istunde = lastStunde;
-    int iminute = lastMinute;
-    int isekunde = lastSekunde;
-    
-    // Log raw values for debugging
-    // ESP_LOGD("CALC", "Time values: Stunde=%d, Minute=%d, Sekunde=%d", istunde, iminute, isekunde);
-    
-    // Validate ranges
-    if (istunde < 0 || istunde > 23 || iminute < 0 || iminute > 59 || isekunde < 0 || isekunde > 59) {
-        ESP_LOGW("CALC", "Time values out of range: Stunde=%d, Minute=%d, Sekunde=%d", istunde, iminute, isekunde);
-        return;
-    }
-    
-    // Format time directly without helper function
-    char zeit[9];
-    snprintf(zeit, sizeof(zeit), "%02d:%02d:%02d", istunde, iminute, isekunde);
-    
-    // Publish state to MQTT
-    const char* stateTopic = "heatingpump/calculated/time/state";
-    hscMqttPublish(stateTopic, zeit, strlen(zeit), true);
-    
-    // Update native ESPHome sensor
-    std::string zeitStr(zeit);
-    if (id(uhrzeit).state != zeitStr) {
-        id(uhrzeit).publish_state(zeitStr);
-    }
-    
-    ESP_LOGI("CALC", "Published time: %s (Stunde=%d, Minute=%d, Sekunde=%d)", zeit, istunde, iminute, isekunde);
+    hscMqttPublish("heatingpump/calculated/date/state", date, strlen(date), true);
+    hscMqttPublish("heatingpump/calculated/time/state", time, strlen(time), true);
+    if (id(datum).state != date) id(datum).publish_state(date);
+    if (id(uhrzeit).state != time) id(uhrzeit).publish_state(time);
 }
-
-// Datetime states are now handled by Home Assistant input_datetime helpers
-// Read by ESPHome text_sensors and written via button triggers
 
 void publishBetriebsart(const std::string& sommerBetriebValue)
 {
@@ -1076,188 +997,99 @@ void publishCompressorActive()
     // Note: Delta T running is published separately by scheduler
 }
 
-// Helper: Check if pattern appears anywhere in text (case-insensitive substring match)
-// Get or create cached UID for a signal (eliminates repeated string ops)
-// Helper: determine live compressor state from CAN relay 0x0a20 (preferred) + Shelly fallback
-inline bool isWpf7CompressorRunning(float shellyPowerW)
+static bool wiloReady()
 {
-    bool relayOn = hasRelayMask && relaisVerdichterOn(lastRelayMask);
-    bool shellyHigh = (!std::isnan(shellyPowerW) && shellyPowerW > COMPRESSOR_OVERRIDE_POWER_W);
-    bool shellyFallback = (!std::isnan(shellyPowerW) && shellyPowerW > COMPRESSOR_POWER_THRESHOLD);
-    return hasRelayMask ? (relayOn || shellyHigh) : shellyFallback;
+    return id(wilo_connected_bs).has_state() && id(wilo_connected_bs).state &&
+           id(wilo_authenticated_bs).has_state() && id(wilo_authenticated_bs).state;
 }
 
-// Publish R410A condenser approach (T_kond - VL) & hot-gas superheat (HG - T_kond) during compressor runs
+static float wiloLiveFlow()
+{
+    // The driver also invalidates this sensor on missing or expired replies.
+    if (!wiloReady() || !id(wilo_flow_rate).has_state()) return NAN;
+    const float flow = id(wilo_flow_rate).state;
+    return wpf7::validFlow(flow) ? flow : NAN;
+}
+
+static float shellyPower()
+{
+    return shellySample.valid ? id(shelly_active_power).state : NAN;
+}
+
+static wpf7::Compressor compressorState()
+{
+    return wpf7::compressor(relaySample.valid, lastRelayMask, shellyPower());
+}
+
+static void publishReading(esphome::sensor::Sensor &sensor, float value, float tolerance = 0.0f)
+{
+    if (!sensor.has_state() || wpf7::readingChanged(sensor.state, value, tolerance))
+        sensor.publish_state(value);
+}
+
 void publishRefrigerantDiagnostics(bool compressorOn)
 {
-    if (!compressorOn || std::isnan(lastHighPressureBar)) {
-        if (!id(verfluessiger_graedigkeit).has_state() || !std::isnan(id(verfluessiger_graedigkeit).state)) {
-            id(verfluessiger_graedigkeit).publish_state(NAN);
-        }
-        if (!id(heissgas_ueberhitzung).has_state() || !std::isnan(id(heissgas_ueberhitzung).state)) {
-            id(heissgas_ueberhitzung).publish_state(NAN);
-        }
-        return;
-    }
-    float tKond = r410aCondensingTempC(lastHighPressureBar);
-    if (std::isnan(tKond)) return;
-
-    if (!std::isnan(lastWpVorlaufIst) && lastWpVorlaufIst > 5.0f) {
-        float approach = tKond - lastWpVorlaufIst;
-        if (!id(verfluessiger_graedigkeit).has_state() ||
-            std::isnan(id(verfluessiger_graedigkeit).state) ||
-            fabsf(id(verfluessiger_graedigkeit).state - approach) > 0.05f) {
-            id(verfluessiger_graedigkeit).publish_state(approach);
-        }
-    }
-    if (!std::isnan(lastHeissgasTemp) && lastHeissgasTemp > 5.0f) {
-        float superheat = lastHeissgasTemp - tKond;
-        if (!id(heissgas_ueberhitzung).has_state() ||
-            std::isnan(id(heissgas_ueberhitzung).state) ||
-            fabsf(id(heissgas_ueberhitzung).state - superheat) > 0.05f) {
-            id(heissgas_ueberhitzung).publish_state(superheat);
-        }
-    }
+    const float tKond = compressorOn ? wpf7::r410aCondensingTempC(lastHighPressureBar) : NAN;
+    publishReading(id(verfluessiger_graedigkeit),
+                   lastWpVorlaufIst > 5.0f ? tKond - lastWpVorlaufIst : NAN, 0.05f);
+    publishReading(id(heissgas_ueberhitzung),
+                   lastHeissgasTemp > 5.0f ? lastHeissgasTemp - tKond : NAN, 0.05f);
 }
 
-// Debounced minimum-flow protection check for WPF 7 (datasheet min warm side = 0.70 m³/h)
 void checkLowFlowGuard()
 {
-    float power = id(shelly_active_power).state;
-    bool compressorOn = isWpf7CompressorRunning(power);
-    bool quellenpumpeOn = hasRelayMask && ((lastRelayMask & RELAY_BIT_QUELLENPUMPE) != 0);
-    bool hpDemandingFlow = compressorOn || quellenpumpeOn;
-
-    bool wiloConnected = id(wilo_connected_bs).has_state() && id(wilo_connected_bs).state;
-    float wiloFlow = id(wilo_flow_rate).has_state() ? id(wilo_flow_rate).state : NAN;
-
-    bool alarmState = id(wp_durchfluss_zu_niedrig).has_state() && id(wp_durchfluss_zu_niedrig).state;
-    unsigned long now = millis();
-
-    if (!hpDemandingFlow || !wiloConnected || std::isnan(wiloFlow)) {
-        lowFlowSinceMs = 0;
-        if (!id(wp_durchfluss_zu_niedrig).has_state() || alarmState) {
-            id(wp_durchfluss_zu_niedrig).publish_state(false);
-        }
-        return;
-    }
-
-    if (wiloFlow < WPF7_MIN_FLOW_WARN_M3H) {
-        if (lowFlowSinceMs == 0) {
-            lowFlowSinceMs = now;
-        }
-        if ((unsigned long)(now - lowFlowSinceMs) >= WPF7_LOW_FLOW_DEBOUNCE_MS) {
-            if (!id(wp_durchfluss_zu_niedrig).has_state() || !alarmState) {
-                ESP_LOGW("WPF7_FLOW", "Low heating flow %.2f m³/h (< %.2f m³/h) while HP active!", wiloFlow, WPF7_MIN_FLOW_WARN_M3H);
-                id(wp_durchfluss_zu_niedrig).publish_state(true);
-            }
-        }
-    } else if (wiloFlow >= WPF7_MIN_FLOW_CLEAR_M3H) {
-        lowFlowSinceMs = 0;
-        if (!id(wp_durchfluss_zu_niedrig).has_state() || alarmState) {
-            id(wp_durchfluss_zu_niedrig).publish_state(false);
-        }
+    const bool demand = compressorState() == wpf7::Compressor::ON ||
+                        (relaySample.valid && (lastRelayMask & wpf7::RELAY_BIT_QUELLENPUMPE));
+    const float flow = wiloLiveFlow();
+    const bool alarm = flowGuard.update(millis(), demand, relaySample.valid && !demand, flow);
+    if (!id(wp_durchfluss_zu_niedrig).has_state() || id(wp_durchfluss_zu_niedrig).state != alarm) {
+        if (alarm) ESP_LOGW("WPF7_FLOW", "Low heating flow %.2f m³/h while HP active", flow);
+        id(wp_durchfluss_zu_niedrig).publish_state(alarm);
     }
 }
 
 void publishCOPEstimate()
 {
-    float power = id(shelly_active_power).state;
-    float vorlauf = lastWpVorlaufIst;
-    float ruecklauf = lastRuecklaufIstTemp;
+    const float power = shellyPower();
+    const float wiloPower = wiloReady() && id(wilo_power_sensor).has_state()
+                            ? id(wilo_power_sensor).state : NAN;
+    publishReading(id(electrical_power_display), power);
+    const bool both = std::isfinite(power) && std::isfinite(wiloPower);
+    publishReading(id(wp_power_without_wilo), both ? std::max(0.0f, power - wiloPower) : NAN);
+    publishReading(id(wilo_power_share), both && power >= 5.0f
+                   ? std::clamp(wiloPower * 100.0f / power, 0.0f, 100.0f) : NAN);
 
-    // Publish electrical power to native sensor
-    if (!std::isnan(power)) {
-        id(electrical_power_display).publish_state(power);
-    }
+    // Measured zero is a real flow. Only missing telemetry uses the nominal
+    // value, and the minimum-flow guard above never uses this approximation.
+    const float liveFlow = wiloLiveFlow();
+    const bool measured = wpf7::validFlow(liveFlow);
+    const float flow = measured ? liveFlow : FALLBACK_FLOW_RATE_M3H;
+    const char *source = measured ? "Wilo Live" : "Fallback (0.90 m³/h)";
+    if (!id(cop_flow_source).has_state() || id(cop_flow_source).state != source)
+        id(cop_flow_source).publish_state(source);
 
-    // Power breakdown: Shelly total vs Wilo Stratos PICO
-    bool wiloConnected = id(wilo_connected_bs).has_state() && id(wilo_connected_bs).state;
-    float wiloPower = (wiloConnected && id(wilo_power_sensor).has_state()) ? id(wilo_power_sensor).state : NAN;
-    if (!std::isnan(power) && !std::isnan(wiloPower)) {
-        float wpOnlyW = power - wiloPower;
-        if (wpOnlyW < 0.0f) wpOnlyW = 0.0f;
-        id(wp_power_without_wilo).publish_state(wpOnlyW);
-        if (power >= 5.0f) {
-            float sharePct = (wiloPower / power) * 100.0f;
-            if (sharePct > 100.0f) sharePct = 100.0f;
-            if (sharePct < 0.0f) sharePct = 0.0f;
-            id(wilo_power_share).publish_state(sharePct);
-        } else {
-            id(wilo_power_share).publish_state(NAN);
-        }
-    }
+    const auto state = compressorState();
+    const bool running = state == wpf7::Compressor::ON;
+    publishReading(id(compressor_running), state == wpf7::Compressor::UNKNOWN ? NAN : float(running));
+    publishRefrigerantDiagnostics(running);
 
-    // Live volume flow from Wilo Stratos PICO (0x08FE) with safe fallback
-    float flowM3h = FALLBACK_FLOW_RATE_M3H;
-    bool usingWiloFlow = false;
-    if (wiloConnected && id(wilo_flow_rate).has_state() &&
-        !std::isnan(id(wilo_flow_rate).state) && id(wilo_flow_rate).state >= 0.05f) {
-        flowM3h = id(wilo_flow_rate).state;
-        usingWiloFlow = true;
-    }
-    const char *srcTxt = usingWiloFlow ? "Wilo Live" : "Fallback (0.90 m³/h)";
-    if (!id(cop_flow_source).has_state() || id(cop_flow_source).state != srcTxt) {
-        id(cop_flow_source).publish_state(srcTxt);
-    }
+    const float heat = wpf7::thermalPower(state, flow, lastWpVorlaufIst, lastRuecklaufIstTemp);
+    const float cop = wpf7::systemCop(heat, power);
+    publishReading(id(estimated_thermal_power), running ? heat : NAN);
+    publishReading(id(thermal_power_live), heat);
+    publishReading(id(estimated_cop), cop);
 
-    // Detect compressor running via CAN relay 0x0a20 (preferred) + Shelly fallback
-    bool compressorOn = isWpf7CompressorRunning(power);
-    id(compressor_running).publish_state(compressorOn ? 1.0f : 0.0f);
-    publishRefrigerantDiagnostics(compressorOn);
-
-    if (!compressorOn || std::isnan(vorlauf) || std::isnan(ruecklauf) || std::isnan(power)) {
-        // Compressor off or invalid values:
-        // - estimated_thermal_power / estimated_cop publish NAN (keeps existing dashboard text)
-        // - thermal_power_live publishes 0.0 kW so HA Riemann energy integration is exact
-        id(estimated_thermal_power).publish_state(NAN);
-        id(estimated_cop).publish_state(NAN);
-        id(thermal_power_live).publish_state(0.0f);
-        return;
-    }
-
-    float deltaT = vorlauf - ruecklauf;
-    if (deltaT < 0.5f) {
-        id(estimated_thermal_power).publish_state(0.0f);
-        id(thermal_power_live).publish_state(0.0f);
-        id(estimated_cop).publish_state(NAN);
-        return;
-    }
-
-    // Q_thermal = flow_rate (m³/h) × 1.163 (kWh/m³·K) × ΔT (K) → kW
-    float thermalPower = flowM3h * WATER_FACTOR * deltaT;
-    id(estimated_thermal_power).publish_state(thermalPower);
-    id(thermal_power_live).publish_state(thermalPower);
-
-    // System COP = thermal output / Shelly total electrical input (incl. compressor, brine & Wilo pump)
-    float electricalKW = power / 1000.0f;
-    float validCop = NAN;
-    if (electricalKW > 0.1f) {
-        float cop = thermalPower / electricalKW;
-        if (cop >= 1.0f && cop <= 10.0f) {
-            validCop = cop;
-            id(estimated_cop).publish_state(cop);
-            ESP_LOGI("COP", "Power=%.0fW (Wilo=%.1fW), Flow=%.2f m³/h (%s), ΔT=%.1fK, Q=%.2fkW, COP=%.2f",
-                     power, std::isnan(wiloPower) ? -1.0f : wiloPower, flowM3h,
-                     usingWiloFlow ? "Wilo" : "Fallback", deltaT, thermalPower, cop);
-        } else {
-            id(estimated_cop).publish_state(NAN);
-        }
-    } else {
-        id(estimated_cop).publish_state(NAN);
-    }
-
-    // Optional MQTT mirror (no-op when HA_MQTT_ENTITIES == 0)
+#if HA_MQTT_ENTITIES
     char buf[16];
-    snprintf(buf, sizeof(buf), "%.2f", thermalPower);
+    snprintf(buf, sizeof(buf), "%.2f", heat);
     hscMqttPublish("heatingpump/calculated/thermal_power/state", std::string(buf));
-    if (!std::isnan(validCop)) {
-        snprintf(buf, sizeof(buf), "%.2f", validCop);
-        hscMqttPublish("heatingpump/calculated/cop/state", std::string(buf));
-    }
+    snprintf(buf, sizeof(buf), "%.2f", cop);
+    hscMqttPublish("heatingpump/calculated/cop/state", std::string(buf));
     snprintf(buf, sizeof(buf), "%.0f", power);
     hscMqttPublish("heatingpump/calculated/electrical_power/state", std::string(buf));
-    hscMqttPublish("heatingpump/calculated/compressor_running/state", std::string(compressorOn ? "on" : "off"));
+    hscMqttPublish("heatingpump/calculated/compressor_running/state",
+                   std::string(state == wpf7::Compressor::UNKNOWN ? "unknown" : running ? "on" : "off"));
+#endif
 }
 
 inline std::string getOrCreateUID(const CanMember &cm, const char* signalName) {
@@ -1618,10 +1450,7 @@ void updateCOPCalculations() {
     }
 }
 
-// Validation removed for simplification - all values are published as-is
-// Invalid values like -255, -32768, etc. will be visible in Home Assistant
-// Users can filter these in HA automations/dashboards if needed
-
+// Unavailable Elster samples are handled before both sensor dispatch paths.
 // ============================================================================
 // SG READY (ressl 2.3.0) - ROOM-SETPOINT BOOST
 // ============================================================================
@@ -1632,7 +1461,7 @@ void updateCOPCalculations() {
 //   2 - Normal     : baseline mode and baseline room setpoint restored
 //   3 - Empfohlen  : mode "Tagbetrieb", room setpoint = baseline + boost 3
 //   4 - Zwang      : mode "Tagbetrieb", room setpoint = baseline + boost 4
-// The baseline is read from the WPM i (never assumed) and persisted in globals.
+// The baseline is read from the WPM i and committed in one NVS record.
 // Writes are skipped when the WPM i already has the value (EEPROM wear).
 
 // Index of an operating mode name in BetriebsartList, -1 if unknown
@@ -1648,143 +1477,296 @@ inline int hscModeIndex(const std::string &name)
 // Deliberately not the LNAME_* macros: a language override must not break the select.
 static const char *const SG_SELECT_OPTIONS[4] = {"1 - EVU Sperre", "2 - Normal", "3 - Empfohlen", "4 - Zwang"};
 
-// Current SG Ready option for the native select (template lambda)
-esphome::optional<std::string> sgReadyCurrentOption()
+// NVS commits a single versioned record before a CAN write. The original
+// restored globals are read on first upgrade and kept as legacy mirrors.
+static wpf7::SgState sgStatus;
+static bool sgLoaded = false;
+
+static void sgMirrorGlobals()
 {
-    int s = id(sg_state);
-    if (s < 1 || s > 4) return {};
-    return std::string(SG_SELECT_OPTIONS[s - 1]);
+    id(sg_state) = sgStatus.state;
+    id(sg_saved_room) = sgStatus.room;
+    id(sg_saved_mode) = sgStatus.mode;
 }
 
-static void sgWriteRoomSetpoint(float t)
+static bool sgStore(const wpf7::SgState &next)
 {
-    char buf[16];
-    snprintf(buf, sizeof(buf), "%.1f", t);
-    writeSignal(&CanMembers[cm_manager], "RAUMSOLLTEMP_I", buf);
-    readSignal(&CanMembers[cm_manager], "RAUMSOLLTEMP_I");
-}
-
-static void sgWriteMode(const char *mode)
-{
-    writeSignal(&CanMembers[cm_manager], "PROGRAMMSCHALTER", mode);
-    readSignal(&CanMembers[cm_manager], "PROGRAMMSCHALTER");
-}
-
-// Store the current WPM i values as baseline (only if none is stored yet)
-static bool sgEnsureBaseline()
-{
-    if (id(sg_saved_room) > 0 && id(sg_saved_mode) >= 0) return true;
-    float room = id(raumsolltemp_i).state;
-    int mode = hscModeIndex(hscLastProgrammschalter);
-    if (std::isnan(room) || room < 10.0f || room > 30.0f || mode < 0) {
-        ESP_LOGW("SG_READY", "No valid baseline yet (room=%.1f, mode='%s') - request ignored",
-                 room, hscLastProgrammschalter.c_str());
+    if (!next.valid(High(BetriebsartList))) {
+        ESP_LOGE("SG_READY", "Incomplete or invalid persistent state, suspending SG control");
+        sgLoaded = false;
         return false;
     }
-    if (mode == 0) {  // Notbetrieb: heat pump in fault mode, do not take over
-        ESP_LOGW("SG_READY", "WPM i is in Notbetrieb - SG Ready request ignored");
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open("wpf7_control", NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, "sg_v1", &next, sizeof(next));
+        if (err == ESP_OK) err = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGE("SG_READY", "Cannot persist SG state (%d), no CAN changes", int(err));
+        sgLoaded = false;
         return false;
     }
-    id(sg_saved_room) = (int) lroundf(room * 10.0f);
-    id(sg_saved_mode) = mode;
-    ESP_LOGI("SG_READY", "Baseline saved: room setpoint %.1f degC, mode %s", room, BetriebsartList[mode].Name);
+    sgStatus = next;
+    sgLoaded = true;
+    sgMirrorGlobals();
     return true;
 }
 
-static void sgSetRoomIfDifferent(float target)
+void sgReadyInit()
 {
-    float cur = id(raumsolltemp_i).state;
-    if (std::isnan(cur) || fabsf(cur - target) > 0.05f) sgWriteRoomSetpoint(target);
-}
-
-static void sgSetModeIfDifferent(const char *mode)
-{
-    if (hscLastProgrammschalter != mode) sgWriteMode(mode);
-}
-
-static void sgRestoreBaseline()
-{
-    if (id(sg_saved_room) > 0) sgSetRoomIfDifferent(id(sg_saved_room) / 10.0f);
-    int mode = id(sg_saved_mode);
-    if (mode >= 0 && mode <= (int) High(BetriebsartList)) sgSetModeIfDifferent(BetriebsartList[mode].Name);
-    if (id(sg_saved_room) > 0 || mode >= 0) {
-        ESP_LOGI("SG_READY", "Baseline restored (room %.1f degC, mode %s)", id(sg_saved_room) / 10.0f,
-                 (mode >= 0 && mode <= (int) High(BetriebsartList)) ? BetriebsartList[mode].Name : "-");
+    nvs_handle_t handle;
+    size_t size = sizeof(sgStatus);
+    esp_err_t err = nvs_open("wpf7_control", NVS_READONLY, &handle);
+    if (err == ESP_OK) {
+        err = nvs_get_blob(handle, "sg_v1", &sgStatus, &size);
+        nvs_close(handle);
     }
-    id(sg_saved_room) = 0;
-    id(sg_saved_mode) = -1;
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        wpf7::SgState legacy;
+        legacy.state = id(sg_state);
+        legacy.room = id(sg_saved_room);
+        legacy.mode = id(sg_saved_mode);
+        sgStore(legacy);
+        return;
+    }
+    sgLoaded = err == ESP_OK && size == sizeof(sgStatus) && sgStatus.valid(High(BetriebsartList));
+    if (sgLoaded) sgMirrorGlobals();
+    else ESP_LOGE("SG_READY", "Cannot restore SG state (%d), suspending SG control", int(err));
 }
 
-static void sgApplyState(int state)
+bool sgInterventionActive()
 {
-    switch (state) {
-        case 2:
-            sgRestoreBaseline();
-            break;
-        case 1:
-            if (!sgEnsureBaseline()) return;
-            sgSetRoomIfDifferent(id(sg_saved_room) / 10.0f);
-            sgSetModeIfDifferent("Bereitschaft");
-            break;
-        case 3:
-        case 4: {
-            if (!sgEnsureBaseline()) return;
-            float boost = (state == 3) ? id(sg_boost_3).state : id(sg_boost_4).state;
-            if (std::isnan(boost) || boost < 0.0f) boost = 0.0f;
-            float saved = id(sg_saved_room) / 10.0f;
-            float target = std::min(saved + boost, std::max(saved, SG_MAX_ROOM_SETPOINT));
-            sgSetRoomIfDifferent(target);
-            sgSetModeIfDifferent("Tagbetrieb");
-            ESP_LOGI("SG_READY", "Boost: room setpoint %.1f + %.1f -> %.1f degC", saved, boost, target);
-            break;
+    return !sgLoaded || sgStatus.pending != 0 || sgStatus.state != 2 || sgStatus.room > 0;
+}
+
+// Current SG Ready option for the native select (template lambda)
+esphome::optional<std::string> sgReadyCurrentOption()
+{
+    int s = sgStatus.state;
+    if (!sgLoaded || s < 1 || s > 4) return {};
+    return std::string(SG_SELECT_OPTIONS[s - 1]);
+}
+
+// A request and its readback are distinct. Keep manual commands ordered even
+// when a user changes a value back before the first reply arrives.
+static std::map<std::string, wpf7::PendingWrite> managerWrites;
+
+static bool writeManagerControl(const char *name, const char *value, int target)
+{
+    if (!writeSignal(&CanMembers[cm_manager], name, value)) return false;
+    managerWrites[name].record(target, millis());
+    // No automation may use a pre-write mirror as confirmation.
+    if (strcmp(name, "RAUMSOLLTEMP_I") == 0) roomSample.valid = false;
+    if (strcmp(name, "RAUMSOLLTEMP_NACHT") == 0) nightSample.valid = false;
+    if (strcmp(name, "PROGRAMMSCHALTER") == 0) modeSample.valid = false;
+    return true;
+}
+
+static bool writeManagerNumber(const char *name, int tenths)
+{
+    char buf[16];
+    snprintf(buf, sizeof(buf), "%.1f", tenths / 10.0);
+    return writeManagerControl(name, buf, tenths);
+}
+
+void setManagerNumber(const char *name, float current, float requested)
+{
+    if (!std::isfinite(requested)) return;
+    if (sgStatus.pending != 0 && (strcmp(name, "RAUMSOLLTEMP_I") == 0 || strcmp(name, "RAUMSOLLTEMP_NACHT") == 0)) {
+        ESP_LOGW("SG_READY", "Room setpoint busy during SG Ready transition");
+        return;
+    }
+    const int target = int(lroundf(requested * 10.0f));
+    const int actual = std::isfinite(current) ? int(lroundf(current * 10.0f)) : -1;
+    if (!managerWrites[name].needed(target, actual, millis())) return;
+    if (writeManagerNumber(name, target)) readSignal(&CanMembers[cm_manager], name);
+}
+
+void setManagerMode(const std::string &name)
+{
+    const int target = hscModeIndex(name);
+    if (target <= 0 || sgStatus.pending != 0) {
+        ESP_LOGW("MODE", "Invalid operating mode or SG Ready transition pending");
+        return;
+    }
+    const char *key = "PROGRAMMSCHALTER";
+    if (!managerWrites[key].needed(target, hscModeIndex(hscLastProgrammschalter), millis())) return;
+    if (writeManagerControl(key, name.c_str(), target)) readSignal(&CanMembers[cm_manager], key);
+}
+
+static void sgCancelRequest()
+{
+    // A cancelled transition never discards an existing baseline.
+    sgFeedback.started.valid = false;
+    if (sgStatus.pending == 0) return;
+    auto next = sgStatus;
+    next.request(0);
+    sgStore(next);
+}
+
+// Only called for MANAGER answers addressed to this controller.
+static void observeManagerControl(const char *name, const std::string &value)
+{
+    const uint32_t now = millis();
+    const bool isMode = strcmp(name, "PROGRAMMSCHALTER") == 0;
+    const bool isRoom = strcmp(name, "RAUMSOLLTEMP_I") == 0;
+    const bool isNight = strcmp(name, "RAUMSOLLTEMP_NACHT") == 0;
+    auto write = managerWrites.find(name);
+    if (!isMode && !isRoom && !isNight && write == managerWrites.end()) return;
+
+    int current = -1;
+    if (isMode) {
+        current = hscModeIndex(value);
+        if (current < 0) {
+            modeSample.valid = false;
+            hscLastProgrammschalter.clear();
+        } else {
+            modeSample.mark(now);
         }
-        default:
-            return;
+        if (sgLoaded && current == 0 && sgStatus.pending != 0) {
+            ESP_LOGW("SG_READY", "Notbetrieb reported, cancelling pending transition");
+            sgCancelRequest();
+        }
+        if (sgFeedback.waiting(now)) sgFeedback.mode = current;
+    } else {
+        char *end = nullptr;
+        float number = strtof(value.c_str(), &end);
+        if (end != value.c_str() && *end == '\0' && std::isfinite(number) &&
+            number >= 10.0f && number <= 65.0f) current = int(lroundf(number * 10.0f));
+        if (isRoom || isNight) {
+            auto &sample = isRoom ? roomSample : nightSample;
+            if (current >= 100 && current <= 300) sample.mark(now);
+            else sample.valid = false;
+        }
+        if (isRoom && sgFeedback.waiting(now)) sgFeedback.room = current;
     }
-    id(sg_state) = state;
-    ESP_LOGI("SG_READY", "SG Ready state %d (%s) applied", state, SG_SELECT_OPTIONS[state - 1]);
+    if (write != managerWrites.end()) write->second.observe(current);
 }
 
-// Request received before the first CAN values were read (applied by sgReadyLoop)
-static std::string sgPendingOption;
+// The HA numbers and select poll their native mirrors. Keep the room
+// controller paused until they, too, show the latest MANAGER replies.
+static bool managerFeedbackCurrent()
+{
+    if (!modeSample.valid || !roomSample.valid || !nightSample.valid) return false;
+    for (const char *key : {"RAUMSOLLTEMP_I", "RAUMSOLLTEMP_NACHT", "PROGRAMMSCHALTER"}) {
+        auto pending = managerWrites.find(key);
+        if (pending != managerWrites.end() && pending->second.sent.valid &&
+            !pending->second.sent.expire(millis(), wpf7::REPLY_WINDOW_MS)) return false;
+    }
+    return id(raumsolltemp_tag_setpoint).state == id(raumsolltemp_i).state &&
+           id(raumsolltemp_nacht_setpoint).state == id(raumsolltemp_nacht).state &&
+           id(betriebsmodus_select).has_state() &&
+           id(betriebsmodus_select).current_option() == hscLastProgrammschalter;
+}
 
-// Entry point for the native select (set_action)
 void sgReadyRequest(const std::string &option)
 {
-    int state = (!option.empty() && option[0] >= '1' && option[0] <= '4') ? option[0] - '0' : 0;
-    if (state == 0) {
-        ESP_LOGW("SG_READY", "Invalid SG Ready option '%s'", option.c_str());
+    int state = 0;
+    for (int i = 0; i < 4; ++i)
+        if (option == SG_SELECT_OPTIONS[i]) state = i + 1;
+    if (state == 0 || !sgLoaded) return;
+    if (hscModeIndex(hscLastProgrammschalter) == 0) {
+        ESP_LOGW("SG_READY", "WPM i is in Notbetrieb, ignoring request");
         return;
     }
-    if (state == id(sg_state)) {
-        sgPendingOption.clear();
+    if (sgStatus.canWithdraw(state)) {
+        sgCancelRequest();
         return;
     }
-    if (!requestManagerStarted || hscLastProgrammschalter.empty() || std::isnan(id(raumsolltemp_i).state)) {
-        // e.g. right after an ESP reboot: apply as soon as the first values are read
-        ESP_LOGW("SG_READY", "WPM i values not read yet - SG Ready request %d queued", state);
-        sgPendingOption = option;
+    if (state == sgStatus.state && sgStatus.pending == 0 && (state != 2 || sgStatus.room == 0)) return;
+    if (state == sgStatus.pending && sgStatus.attempts < 3) return;
+    if (state != 2 && state != sgStatus.pending && sgLastApply.valid &&
+        !sgLastApply.expire(millis(), SG_MIN_INTERVAL_MS)) {
+        ESP_LOGW("SG_READY", "Minimum interval between SG Ready changes has not elapsed");
         return;
     }
-    sgPendingOption.clear();
-    uint32_t now = millis();
-    if (state != 2 && sgLastApplyMs != 0 && (uint32_t)(now - sgLastApplyMs) < SG_MIN_INTERVAL_MS) {
-        ESP_LOGW("SG_READY", "Last SG Ready change %lus ago (minimum %lus) - request %d ignored",
-                 (unsigned long) ((now - sgLastApplyMs) / 1000), (unsigned long) (SG_MIN_INTERVAL_MS / 1000), state);
-        return;
-    }
-    sgApplyState(state);
-    if (id(sg_state) == state) sgLastApplyMs = now;
+    // A reversal supersedes any queued request, even if sg_state is still 2.
+    auto next = sgStatus;
+    next.request(state);
+    if (!sgStore(next)) return;
+    sgFeedback.started.valid = false;
+    sgLastAttempt.mark(millis());
 }
 
-// Called every second (heatingpump.yaml interval): applies a queued request
+static void sgApplyReadback(int state, uint32_t now)
+{
+    // Both answers belong to a new read round. Never act on an old cached mode.
+    if (!sgFeedback.complete(now) || hscModeIndex(hscLastProgrammschalter) <= 0) return;
+
+    auto next = sgStatus;
+    if (next.room == 0 && next.mode == -1 && state != 2) {
+        next.room = sgFeedback.room;
+        next.mode = sgFeedback.mode;
+    }
+    const int savedRoom = next.room;
+    const int savedMode = next.mode;
+    if (!next.valid(High(BetriebsartList)) || savedMode <= 0) {
+        ESP_LOGW("SG_READY", "No complete baseline, leaving controller unchanged");
+        sgCancelRequest();
+        return;
+    }
+
+    int room = savedRoom;
+    int mode = savedMode;
+    if (state == 1) mode = hscModeIndex("Bereitschaft");
+    if (state == 3 || state == 4) {
+        float boost = state == 3 ? id(sg_boost_3).state : id(sg_boost_4).state;
+        if (!std::isfinite(boost) || boost < 0.0f) boost = 0.0f;
+        room = std::min(savedRoom + int(lroundf(boost * 10.0f)),
+                        std::max(savedRoom, int(SG_MAX_ROOM_SETPOINT * 10)));
+        mode = hscModeIndex("Tagbetrieb");
+    }
+    if (mode <= 0) return;
+
+    if (sgFeedback.matches(room, mode, now)) {
+        // Commit only after confirmation, including when the last command
+        // was a rapid reversal, was lost, or was followed by an ESP reboot.
+        next.confirm();
+        if (!sgStore(next)) return;
+        sgLastApply.mark(now);
+        sgFeedback.started.valid = false;
+        ESP_LOGI("SG_READY", "Confirmed %s", SG_SELECT_OPTIONS[state - 1]);
+        return;
+    }
+
+    // Only retry fields that the device still reports as different. Stop
+    // writing after three attempts, keep checking and allow an explicit retry.
+    if (sgStatus.attempts < 3) {
+        ++next.attempts;
+        if (!sgStore(next)) return;
+        bool sent = true;
+        if (sgFeedback.room != room)
+            sent = writeManagerNumber("RAUMSOLLTEMP_I", room);
+        if (sent && sgFeedback.mode != mode)
+            sent = writeManagerControl("PROGRAMMSCHALTER", BetriebsartList[mode].Name, mode);
+        if (sent) sgLastApply.mark(now);
+        sgLastAttempt.mark(now);
+    } else {
+        ESP_LOGW("SG_READY", "Awaiting confirmation of %s, baseline retained", SG_SELECT_OPTIONS[state - 1]);
+    }
+    sgFeedback.started.valid = false;
+}
+
 void sgReadyLoop()
 {
-    if (sgPendingOption.empty()) return;
-    if (!requestManagerStarted || hscLastProgrammschalter.empty() || std::isnan(id(raumsolltemp_i).state)) return;
-    std::string option = sgPendingOption;
-    sgPendingOption.clear();
-    sgReadyRequest(option);
+    const int state = sgStatus.pending;
+    if (!sgLoaded || state < 1 || state > 4 || !requestManagerStarted) return;
+    const uint32_t now = millis();
+    if (sgFeedback.waiting(now)) {
+        if (sgFeedback.complete(now)) sgApplyReadback(state, now);
+        return;
+    }
+    // Drain earlier answers before starting a new pair. No CAN transaction
+    // identifier is available, so an old reply must not confirm a reversal.
+    if (sgLastAttempt.valid && !sgLastAttempt.expire(now, sgStatus.attempts >= 3 ? 30000 : wpf7::REPLY_WINDOW_MS))
+        return;
+    sgLastAttempt.mark(now);
+    if (readSignal(&CanMembers[cm_manager], "PROGRAMMSCHALTER") &&
+        readSignal(&CanMembers[cm_manager], "RAUMSOLLTEMP_I")) {
+        sgFeedback.begin(now);
+    }
 }
 
 // ROOM TEMPERATURE FEED (2.4.0) removed in 2.5.0: a WPM i uses a room temperature only
@@ -1887,25 +1869,6 @@ std::string relaisBitsText(uint16_t v)
     return std::string(buf);
 }
 
-// ressl 2.9.0: human-readable relay status from ComfortSoft 4.2.0 CWpmIStatusPage
-std::string relaisKlartext(uint16_t v)
-{
-    std::string out;
-    auto add = [&](const char *label) {
-        if (!out.empty()) out += ", ";
-        out += label;
-    };
-    if (relaisVerdichterOn(v))           add("Verdichter");
-    if (v & RELAY_BIT_QUELLENPUMPE)      add("Quellenpumpe");
-    if (v & RELAY_BIT_PUFFERLADEPUMPE)   add("Pufferladepumpe");
-    if (v & RELAY_BIT_HEIZKREISPUMPE)    add("Heizkreispumpe");
-    if (v & RELAY_BIT_DHC1)              add("DHC1");
-    if (v & RELAY_BIT_DHC2)              add("DHC2");
-    if (v & RELAY_BIT_WW_VENTIL)         add("WW-Ventil");
-    if (v & RELAY_BIT_KUEHLEN)           add("Kühlen");
-    return out.empty() ? std::string("Alle aus") : out;
-}
-
 // ressl 2.9.0: Official Stiebel Eltron WPM i error codes (WPC_WPMi manual p. 36 + ElsterTable)
 std::string wpmiErrorText(int code)
 {
@@ -1954,13 +1917,115 @@ std::string wpmiErrorText(int code)
 }
 // ---- RELAIS & WPMi pure logic end ----
 
+// An absent reply expires by age. A device reporting "not available"
+// invalidates immediately. Binary values keep their last observation and
+// have separate validity flags, so missing data never clears an alarm.
+static void invalidateMeasurement(uint32_t signalHash)
+{
+    switch (signalHash) {
+        case HASH_SAMMEL_RELAISSTATUS:
+            relaySample.valid = false;
+            lastRelayMask = 0;
+            publishReading(id(relaisstatus_raw), NAN);
+            id(relaisstatus_bits).publish_state("unbekannt");
+            id(relaisstatus_klartext).publish_state("unbekannt");
+            break;
+        case HASH_WPVORLAUFIST:
+            supplySample.valid = false;
+            lastWpVorlaufIst = NAN;
+            publishReading(id(wpvorlaufist), NAN);
+            publishReading(id(delta_t), NAN);
+            break;
+        case HASH_RUECKLAUFISTTEMP:
+            returnSample.valid = false;
+            lastRuecklaufIstTemp = NAN;
+            publishReading(id(ruecklaufisttemp), NAN);
+            publishReading(id(delta_t), NAN);
+            break;
+        case HASH_MASCHINENDRUCK:
+            pressureSample.valid = false;
+            lastHighPressureBar = NAN;
+            publishReading(id(maschinendruck_raw), NAN);
+            publishReading(id(hochdruck_kaeltekreis), NAN);
+            publishReading(id(kondensationstemp_r410a), NAN);
+            break;
+        case HASH_HEISSGAS_TEMP:
+            hotGasSample.valid = false;
+            lastHeissgasTemp = NAN;
+            publishReading(id(heissgas_temp), NAN);
+            break;
+        case HASH_FEHLERMELDUNG:
+            faultSample.valid = false;
+            publishReading(id(fehlermeldung), NAN);
+            id(fehler_status).publish_state("unbekannt");
+            return;
+        case HASH_BRENNER:
+            burnerSample.valid = false;
+            return;
+        case HASH_PROGRAMMSCHALTER:
+            modeSample.valid = false;
+            sgFeedback.mode = -1;
+            hscLastProgrammschalter.clear();
+            id(programmschalter).publish_state("unbekannt");
+            return;
+        case HASH_RAUMSOLLTEMP_I:
+            roomSample.valid = false;
+            sgFeedback.room = -1;
+            publishReading(id(raumsolltemp_i), NAN);
+            return;
+        case HASH_RAUMSOLLTEMP_NACHT:
+            nightSample.valid = false;
+            publishReading(id(raumsolltemp_nacht), NAN);
+            return;
+        case HASH_RAUMSOLLTEMP_II: publishReading(id(raumsolltemp_ii), NAN); return;
+        case HASH_RAUMSOLLTEMP_III: publishReading(id(raumsolltemp_iii), NAN); return;
+        case HASH_EINSTELL_SPEICHERSOLLTEMP: publishReading(id(einstell_speichersolltemp), NAN); return;
+        case HASH_EINSTELL_SPEICHERSOLLTEMP2: publishReading(id(einstell_speichersolltemp2), NAN); return;
+        case HASH_AUSSENTEMP: publishReading(id(aussentemp), NAN); return;
+        case HASH_QUELLE_IST: publishReading(id(quelle_ist), NAN); return;
+        case HASH_QUELLENSOLLTEMPERATUR: publishReading(id(quellensolltemperatur), NAN); return;
+        case HASH_PUFFERSOLL: publishReading(id(puffersoll), NAN); return;
+        case HASH_ZWEITER_WE_STATUS: publishReading(id(zweiter_we_status_raw), NAN); return;
+        case HASH_LAUFZEIT_WP1:
+            publishReading(id(laufzeit_wp1_raw), NAN);
+            publishReading(id(verdichter_betriebsstunden), NAN);
+            return;
+        case HASH_LAUFZEIT_DHC1: publishReading(id(dhc1_betriebsstunden), NAN); return;
+        case HASH_LAUFZEIT_DHC2: publishReading(id(dhc2_betriebsstunden), NAN); return;
+        case HASH_STILLSTANDZEIT_0: publishReading(id(verdichter_rest_stillstand), NAN); return;
+        case HASH_HEIZKURVE: publishReading(id(heizkurve_wert), NAN); return;
+        case HASH_VORLAUFSOLLTEMP: publishReading(id(vorlauf_solltemp), NAN); return;
+        case HASH_JAHR: case HASH_MONAT: case HASH_TAG:
+        case HASH_STUNDE: case HASH_MINUTE: case HASH_SEKUNDE:
+            clockSnapshot.reset();
+            return;
+        default: return;
+    }
+    nextCOPUpdate = millis();
+}
+
+static void expireMeasurements(uint32_t now)
+{
+    if (shellySample.expire(now, wpf7::TEMP_TTL_MS)) nextCOPUpdate = now;
+    if (relaySample.expire(now, wpf7::RELAY_TTL_MS)) invalidateMeasurement(HASH_SAMMEL_RELAISSTATUS);
+    if (supplySample.expire(now, wpf7::TEMP_TTL_MS)) invalidateMeasurement(HASH_WPVORLAUFIST);
+    if (returnSample.expire(now, wpf7::TEMP_TTL_MS)) invalidateMeasurement(HASH_RUECKLAUFISTTEMP);
+    if (pressureSample.expire(now, wpf7::TEMP_TTL_MS)) invalidateMeasurement(HASH_MASCHINENDRUCK);
+    if (hotGasSample.expire(now, wpf7::TEMP_TTL_MS)) invalidateMeasurement(HASH_HEISSGAS_TEMP);
+    if (faultSample.expire(now, wpf7::STATUS_TTL_MS)) invalidateMeasurement(HASH_FEHLERMELDUNG);
+    if (burnerSample.expire(now, wpf7::STATUS_TTL_MS)) invalidateMeasurement(HASH_BRENNER);
+    if (modeSample.expire(now, wpf7::STATUS_TTL_MS)) invalidateMeasurement(HASH_PROGRAMMSCHALTER);
+    if (roomSample.expire(now, wpf7::TEMP_TTL_MS)) invalidateMeasurement(HASH_RAUMSOLLTEMP_I);
+    if (nightSample.expire(now, wpf7::TEMP_TTL_MS)) invalidateMeasurement(HASH_RAUMSOLLTEMP_NACHT);
+}
+
 void updateNativeSensors(const char* signalName, const std::string& value, const std::string& publishValue) {
     uint32_t signalHash = hash_runtime(signalName);
     
     // Parse float value once for numeric sensors
     char* endPtr;
     float floatValue = strtof(value.c_str(), &endPtr);
-    bool isValidFloat = (endPtr != value.c_str() && *endPtr == '\0');
+    bool isValidFloat = (endPtr != value.c_str() && *endPtr == '\0' && std::isfinite(floatValue));
     
     switch (signalHash) {
         // Temperature sensors
@@ -1972,32 +2037,23 @@ void updateNativeSensors(const char* signalName, const std::string& value, const
             
         case HASH_RUECKLAUFISTTEMP:
             if (isValidFloat) {
+                returnSample.mark(millis());
                 lastRuecklaufIstTemp = floatValue;
                 if (!id(ruecklaufisttemp).has_state() || id(ruecklaufisttemp).state != floatValue) {
                     id(ruecklaufisttemp).publish_state(floatValue);
                 }
-                if (!std::isnan(lastWpVorlaufIst) && lastWpVorlaufIst > -50.0f && floatValue > -50.0f) {
-                    float deltaT = lastWpVorlaufIst - floatValue;
-                    if (!id(delta_t).has_state() || fabsf(id(delta_t).state - deltaT) > 0.005f) {
-                        id(delta_t).publish_state(deltaT);
-                    }
-                }
+                publishReading(id(delta_t), wpf7::temperatureDelta(lastWpVorlaufIst, lastRuecklaufIstTemp), 0.005f);
             }
             break;
             
         case HASH_WPVORLAUFIST:
             if (isValidFloat) {
+                supplySample.mark(millis());
                 lastWpVorlaufIst = floatValue;
                 if (!id(wpvorlaufist).has_state() || id(wpvorlaufist).state != floatValue) {
                     id(wpvorlaufist).publish_state(floatValue);
                 }
-                // Calculate and publish Delta T
-                if (!std::isnan(lastRuecklaufIstTemp) && lastRuecklaufIstTemp > -50.0f && floatValue > -50.0f) {
-                    float deltaT = floatValue - lastRuecklaufIstTemp;
-                    if (!id(delta_t).has_state() || fabsf(id(delta_t).state - deltaT) > 0.005f) {
-                        id(delta_t).publish_state(deltaT);
-                    }
-                }
+                publishReading(id(delta_t), wpf7::temperatureDelta(lastWpVorlaufIst, lastRuecklaufIstTemp), 0.005f);
             }
             break;
             
@@ -2013,6 +2069,7 @@ void updateNativeSensors(const char* signalName, const std::string& value, const
             
         case HASH_HEISSGAS_TEMP:
             if (isValidFloat) {
+                hotGasSample.mark(millis());
                 lastHeissgasTemp = floatValue;
                 if (!id(heissgas_temp).has_state() || id(heissgas_temp).state != floatValue) {
                     id(heissgas_temp).publish_state(floatValue);
@@ -2033,14 +2090,10 @@ void updateNativeSensors(const char* signalName, const std::string& value, const
                     id(maschinendruck_raw).publish_state(floatValue);
                 }
                 float pressureBar = floatValue / 10.0f;
+                pressureSample.mark(millis());
                 lastHighPressureBar = pressureBar;
-                if (!id(hochdruck_kaeltekreis).has_state() || fabsf(id(hochdruck_kaeltekreis).state - pressureBar) > 0.05f) {
-                    id(hochdruck_kaeltekreis).publish_state(pressureBar);
-                }
-                float tKond = r410aCondensingTempC(pressureBar);
-                if (!std::isnan(tKond) && (!id(kondensationstemp_r410a).has_state() || fabsf(id(kondensationstemp_r410a).state - tKond) > 0.05f)) {
-                    id(kondensationstemp_r410a).publish_state(tKond);
-                }
+                publishReading(id(hochdruck_kaeltekreis), pressureBar, 0.05f);
+                publishReading(id(kondensationstemp_r410a), wpf7::r410aCondensingTempC(pressureBar), 0.05f);
             }
             break;
 
@@ -2048,21 +2101,21 @@ void updateNativeSensors(const char* signalName, const std::string& value, const
             if (isValidFloat) {
                 uint16_t mask = static_cast<uint16_t>(lroundf(floatValue));
                 lastRelayMask = mask;
-                hasRelayMask = true;
+                relaySample.mark(millis());
                 if (!id(relaisstatus_raw).has_state() || id(relaisstatus_raw).state != floatValue) {
                     id(relaisstatus_raw).publish_state(floatValue);
                     id(relaisstatus_bits).publish_state(relaisBitsText(mask));
-                    id(relaisstatus_klartext).publish_state(relaisKlartext(mask));
+                    id(relaisstatus_klartext).publish_state(wpf7::relaisKlartext(mask));
                 }
                 auto pubBin = [](esphome::binary_sensor::BinarySensor &bs, bool val) {
                     if (!bs.has_state() || bs.state != val) bs.publish_state(val);
                 };
-                pubBin(id(relais_verdichter),      relaisVerdichterOn(mask));
-                pubBin(id(relais_quellenpumpe),    (mask & RELAY_BIT_QUELLENPUMPE) != 0);
-                pubBin(id(relais_pufferladepumpe), (mask & RELAY_BIT_PUFFERLADEPUMPE) != 0);
-                pubBin(id(relais_heizkreispumpe),  (mask & RELAY_BIT_HEIZKREISPUMPE) != 0);
-                pubBin(id(relais_dhc1),            (mask & RELAY_BIT_DHC1) != 0);
-                pubBin(id(relais_dhc2),            (mask & RELAY_BIT_DHC2) != 0);
+                pubBin(id(relais_verdichter),      wpf7::relaisVerdichterOn(mask));
+                pubBin(id(relais_quellenpumpe),    (mask & wpf7::RELAY_BIT_QUELLENPUMPE) != 0);
+                pubBin(id(relais_pufferladepumpe), (mask & wpf7::RELAY_BIT_PUFFERLADEPUMPE) != 0);
+                pubBin(id(relais_heizkreispumpe),  (mask & wpf7::RELAY_BIT_HEIZKREISPUMPE) != 0);
+                pubBin(id(relais_dhc1),            (mask & wpf7::RELAY_BIT_DHC1) != 0);
+                pubBin(id(relais_dhc2),            (mask & wpf7::RELAY_BIT_DHC2) != 0);
             }
             break;
 
@@ -2102,13 +2155,13 @@ void updateNativeSensors(const char* signalName, const std::string& value, const
             break;
 
         case HASH_HEIZKURVE:
-            if (isValidFloat && floatValue >= 0.0f && floatValue <= 5.0f && (!id(heizkurve_wert).has_state() || fabsf(id(heizkurve_wert).state - floatValue) > 0.005f)) {
+            if (isValidFloat && floatValue >= 0.0f && floatValue <= 5.0f && (!id(heizkurve_wert).has_state() || !std::isfinite(id(heizkurve_wert).state) || fabsf(id(heizkurve_wert).state - floatValue) > 0.005f)) {
                 id(heizkurve_wert).publish_state(floatValue);
             }
             break;
 
         case HASH_VORLAUFSOLLTEMP:
-            if (isValidFloat && floatValue > -30.0f && floatValue < 80.0f && (!id(vorlauf_solltemp).has_state() || fabsf(id(vorlauf_solltemp).state - floatValue) > 0.05f)) {
+            if (isValidFloat && floatValue > -30.0f && floatValue < 80.0f && (!id(vorlauf_solltemp).has_state() || !std::isfinite(id(vorlauf_solltemp).state) || fabsf(id(vorlauf_solltemp).state - floatValue) > 0.05f)) {
                 id(vorlauf_solltemp).publish_state(floatValue);
             }
             break;
@@ -2168,6 +2221,7 @@ void updateNativeSensors(const char* signalName, const std::string& value, const
             
         case HASH_FEHLERMELDUNG:
             if (isValidFloat) {
+                faultSample.mark(millis());
                 int errCode = static_cast<int>(lroundf(floatValue));
                 if (!id(fehlermeldung).has_state() || id(fehlermeldung).state != floatValue) {
                     id(fehlermeldung).publish_state(floatValue);
@@ -2197,7 +2251,12 @@ void updateNativeSensors(const char* signalName, const std::string& value, const
         // HASH_INITIALISIERUNG: removed in 2.3.0 (the MANAGER never answered it)
 
         case HASH_BRENNER: {
-            bool state = (isValidFloat && floatValue > 0.5f);
+            if (!isValidFloat) {
+                invalidateMeasurement(signalHash);
+                break;
+            }
+            burnerSample.mark(millis());
+            bool state = floatValue > 0.5f;
             if (!id(brenner).has_state() || id(brenner).state != state) {
                 id(brenner).publish_state(state);
             }
@@ -2263,96 +2322,20 @@ void updateSensor(const CanMember &cm, const ElsterIndex *ei, const std::string 
     uint32_t signalHash = hash_runtime(signalName);
     
     switch (signalHash) {
-        case HASH_JAHR: {
-            char* endPtr;
-            long intValue = strtol(value.c_str(), &endPtr, 10);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastJahr = static_cast<int>(intValue);
-                // ESP_LOGD("CALC", "Updated JAHR: %d", lastJahr);
-            }
+        case HASH_JAHR:
+        case HASH_MONAT:
+        case HASH_TAG:
+        case HASH_STUNDE:
+        case HASH_MINUTE:
+        case HASH_SEKUNDE:
+            if (cm.CanId == CanMembers[cm_manager].CanId) receiveClock(signalName, value);
             break;
-        }
-        
-        case HASH_MONAT: {
-            char* endPtr;
-            long intValue = strtol(value.c_str(), &endPtr, 10);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastMonat = static_cast<int>(intValue);
-                // ESP_LOGD("CALC", "Updated MONAT: %d", lastMonat);
-            }
-            break;
-        }
-        
-        case HASH_TAG: {
-            char* endPtr;
-            long intValue = strtol(value.c_str(), &endPtr, 10);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastTag = static_cast<int>(intValue);
-                // ESP_LOGD("CALC", "Updated TAG: %d", lastTag);
-                publishDate();
-            }
-            break;
-        }
-        
-        case HASH_STUNDE: {
-            char* endPtr;
-            long intValue = strtol(value.c_str(), &endPtr, 10);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastStunde = static_cast<int>(intValue);
-                // ESP_LOGD("CALC", "Updated STUNDE: %d", lastStunde);
-            }
-            break;
-        }
-        
-        case HASH_MINUTE: {
-            char* endPtr;
-            long intValue = strtol(value.c_str(), &endPtr, 10);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastMinute = static_cast<int>(intValue);
-                // ESP_LOGD("CALC", "Updated MINUTE: %d", lastMinute);
-                publishTime();
-            }
-            break;
-        }
-        
-        case HASH_SEKUNDE: {
-            char* endPtr;
-            long intValue = strtol(value.c_str(), &endPtr, 10);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastSekunde = static_cast<int>(intValue);
-                // ESP_LOGD("CALC", "Updated SEKUNDE: %d", lastSekunde);
-            }
-            break;
-        }
-        
+
         case HASH_SOMMERBETRIEB:
             publishBetriebsart(value);
             break;
         
-        case HASH_WPVORLAUFIST: {
-            char* endPtr;
-            float floatValue = strtof(value.c_str(), &endPtr);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastWpVorlaufIst = floatValue;
-                // Delta T will be calculated and published by scheduler
-            } else {
-                ESP_LOGW("CALC", "Failed to parse WPVORLAUFIST value: %s", value.c_str());
-            }
-            break;
-        }
-        
-        case HASH_RUECKLAUFISTTEMP: {
-            char* endPtr;
-            float floatValue = strtof(value.c_str(), &endPtr);
-            if (endPtr != value.c_str() && *endPtr == '\0') {
-                lastRuecklaufIstTemp = floatValue;
-                // Delta T will be calculated and published by scheduler
-            } else {
-                ESP_LOGW("CALC", "Failed to parse RUECKLAUFISTTEMP value: %s", value.c_str());
-            }
-            break;
-        }
-        
+        // Temperatures are stored once, in updateNativeSensors().
         case HASH_VERDICHTER: {
             char* endPtr;
             float floatValue = strtof(value.c_str(), &endPtr);
@@ -2454,20 +2437,13 @@ void processCalculatedSensors() {
         unsigned long compressor_interval = CALC_COMPRESSOR_FREQUENCY * 1000UL;
         nextCompressorUpdate = now + getRandomInRange(0, compressor_interval + 1);
         
-        // Date/Time sensors (1min frequency)
-        unsigned long datetime_interval = CALC_DATETIME_FREQUENCY * 1000UL;
-        nextDateTimeUpdate = now + getRandomInRange(0, datetime_interval + 1);
-        
+
         // Betriebsart sensor (1min frequency)
         unsigned long betriebsart_interval = CALC_BETRIEBSART_FREQUENCY * 1000UL;
         nextBetriebsartUpdate = now + getRandomInRange(0, betriebsart_interval + 1);
 
-        // COP estimation (30s frequency)
-        unsigned long cop_interval = CALC_DELTA_T_FREQUENCY * 1000UL;
-        nextCOPUpdate = now + getRandomInRange(5000, cop_interval + 1);
-
-        // Low-flow protection watchdog (5s frequency)
-        nextLowFlowCheck = now + 5000UL;
+        // Re-evaluate live measurements even when the most recent reply was lost.
+        nextCOPUpdate = now;
 
         // CAN diagnostics (30s frequency)
         unsigned long can_diag_interval = CALC_CAN_DIAG_FREQUENCY * 1000UL;
@@ -2478,6 +2454,7 @@ void processCalculatedSensors() {
     }
     
     if (!initialized) return; // Wait for request manager to start
+    expireMeasurements(now);
     
     // Check and publish Delta T sensors
     if (hscTimeReached(now, nextDeltaTUpdate)) {
@@ -2495,22 +2472,13 @@ void processCalculatedSensors() {
     // Check and publish COP estimation
     if (hscTimeReached(now, nextCOPUpdate)) {
         publishCOPEstimate();
-        nextCOPUpdate = now + (CALC_DELTA_T_FREQUENCY * 1000UL) + getRandomInRange(0, 1000);
+        nextCOPUpdate = now + 5000UL;
     }
 
-    // Check WPF 7 minimum flow guard (5s cadence)
-    if (hscTimeReached(now, nextLowFlowCheck)) {
-        checkLowFlowGuard();
-        nextLowFlowCheck = now + 5000UL;
-    }
+    // Also evaluate the debounce timer when no value changed.
+    checkLowFlowGuard();
 
-    // Check and publish Date/Time sensors
-    if (hscTimeReached(now, nextDateTimeUpdate)) {
-        publishDate();
-        publishTime();
-        nextDateTimeUpdate = now + (CALC_DATETIME_FREQUENCY * 1000UL) + getRandomInRange(0, 1000);
-    }
-    
+
     // Check and publish Betriebsart sensor (only if SOMMERBETRIEB value is available)
     if (hscTimeReached(now, nextBetriebsartUpdate)) {
         // Betriebsart requires a value parameter, so we skip auto-publishing
@@ -2525,13 +2493,14 @@ void processCalculatedSensors() {
     }
 }
 
-// Timeout tracking removed for simplification
-// Signals that don't respond will simply not update in Home Assistant
-
 // Process signal request table with frequency-based scheduling
 void processSignalRequests() {
     unsigned long now = millis();
     
+    static const SignalRequest *relayRequest = nullptr;
+    static bool clockEnabled = false;
+    static unsigned long nextRelayRequest = 0;
+
     // Startup delay: wait before starting signal requests
     if (!requestManagerStarted) {
         if (requestManagerStartTime == 0) {
@@ -2545,19 +2514,28 @@ void processSignalRequests() {
         }
         
         requestManagerStarted = true;
-        ESP_LOGI("REQUEST_MGR", "Signal request manager active - processing %d signal definitions", 
+        ESP_LOGI("REQUEST_MGR", "Signal request manager active - processing %zu signal definitions",
                  SIGNAL_REQUEST_COUNT);
         
         // Initialize all signal schedules with random offsets to spread out initial load
         ESP_LOGI("REQUEST_MGR", "Initializing signal schedules with random offsets to prevent burst");
-        for (int i = 0; i < SIGNAL_REQUEST_COUNT; i++) {
+        for (size_t i = 0; i < SIGNAL_REQUEST_COUNT; i++) {
             const SignalRequest& req = signalRequests[i];
             const ElsterIndex* ei = GetElsterIndex(req.signalName);
-            if (!ei || ei->Index == 0xFFFF) continue;
+            if (!ei || ei->Index == 0) continue;
             
             // Skip blacklisted signals during initialization
             if (isPermanentlyBlacklisted(ei->Name)) continue;
             
+            if (req.member == cm_kessel && strcmp(req.signalName, "SAMMEL_RELAISSTATUS") == 0) {
+                relayRequest = &req;
+                nextRelayRequest = now;
+                continue;
+            }
+            if (req.member == cm_manager && wpf7::ClockSnapshot::isField(req.signalName)) {
+                if (strcmp(req.signalName, "TAG") == 0) clockEnabled = true;
+                continue;
+            }
             unsigned long intervalMs = req.frequency * 1000UL;
             // Cap initial boot stagger to 90 s so even 10-min counters populate promptly after reboot
             unsigned long initSpanMs = (intervalMs > 90000UL) ? 90000UL : intervalMs;
@@ -2584,24 +2562,40 @@ void processSignalRequests() {
                 nextRequestTime[key] = now + randomOffset;
             }
         }
-        ESP_LOGI("REQUEST_MGR", "Initialized %d signal schedules", nextRequestTime.size());
+        ESP_LOGI("REQUEST_MGR", "Initialized %zu signal schedules", nextRequestTime.size());
     }
     
     // Rate limiting: send up to MAX_REQUESTS_PER_ITERATION requests per iteration
     // Randomization in scheduling prevents bursts
     int requestsSentThisIteration = 0;
+    // Clock rounds must finish within 30 s even when many other readings
+    // are due. Keep the higher-priority relay cadence during such rounds.
+    if (relayRequest && hscTimeReached(now, nextRelayRequest)) {
+        readSignal(&CanMembers[cm_kessel], relayRequest->signalName);
+        nextRelayRequest = now + relayRequest->frequency * 1000UL;
+        ++requestsSentThisIteration;
+    }
+    if (requestsSentThisIteration < MAX_REQUESTS_PER_ITERATION && clockEnabled && pollClock(now))
+        ++requestsSentThisIteration;
     
     // Round-robin processing: start from last position to prevent starvation of signals at end of array
     // Process all signals, wrapping around, until we hit rate limit or complete full cycle
-    int processedCount = 0;
-    int currentIndex = signalProcessingStartIndex;
+    size_t processedCount = 0;
+    size_t currentIndex = signalProcessingStartIndex;
     
     while (processedCount < SIGNAL_REQUEST_COUNT && requestsSentThisIteration < MAX_REQUESTS_PER_ITERATION) {
         const SignalRequest& req = signalRequests[currentIndex];
         processedCount++;
-        
+        const bool sgReading = sgLoaded && sgStatus.pending != 0 && req.member == cm_manager &&
+            (strcmp(req.signalName, "PROGRAMMSCHALTER") == 0 || strcmp(req.signalName, "RAUMSOLLTEMP_I") == 0);
+        if (&req == relayRequest || sgReading ||
+            (req.member == cm_manager && wpf7::ClockSnapshot::isField(req.signalName))) {
+            currentIndex = (currentIndex + 1) % SIGNAL_REQUEST_COUNT;
+            continue;
+        }
+
         const ElsterIndex* ei = GetElsterIndex(req.signalName);
-        if (!ei || ei->Index == 0xFFFF) {
+        if (!ei || ei->Index == 0) {
             // Move to next signal and continue
             currentIndex = (currentIndex + 1) % SIGNAL_REQUEST_COUNT;
             continue; // Signal not found in table
@@ -2669,7 +2663,6 @@ void processSignalRequests() {
             // Get the next scheduled time for this signal
             unsigned long nextScheduled = nextRequestTime[key];
             
-            // Check if this signal is overdue (current time >= scheduled time)
             if (hscTimeReached(now, nextScheduled)) {
                 readSignal(member, ei);
                 requestsSentThisIteration++;
@@ -2688,6 +2681,7 @@ void processSignalRequests() {
         // Move to next signal in round-robin fashion (wrap around at end)
         currentIndex = (currentIndex + 1) % SIGNAL_REQUEST_COUNT;
     }
+    signalProcessingStartIndex = currentIndex;
 }
 
 // ressl 2.3.0: (member, index) pairs that are actually polled. Only answers
@@ -2730,12 +2724,8 @@ void processAndUpdate(uint32_t can_id, std::vector<uint8_t> msg)
     // ressl 2.4.1: the passive monitor sees every frame, before anything is dropped
     busMonOnFrame(can_id, msg);
 
-    if (msg.size() < 7) return;
-
-    // Elster type nibble: 0 = write, 1 = read request, 2 = response.
-    // A read request (e.g. from another bus member) carries no value; decoding
-    // it used to publish a bogus 0 for that signal.
-    if ((msg[0] & 0x0F) == 0x01) return;
+    // Only read responses addressed to this PC carry a requested measurement.
+    if (!wpf7::responseFor(msg.data(), msg.size(), CanMembers[cm_pc].CanId)) return;
 
     canScanOnFrame(can_id, msg);
 
@@ -2753,60 +2743,48 @@ void processAndUpdate(uint32_t can_id, std::vector<uint8_t> msg)
         return; // Reject before lookup, parsing, formatting, logging
     }
 
+    const size_t offset = msg[2] == 0xfa ? 5 : 3;
+    const uint16_t raw = (uint16_t(msg[offset]) << 8) | msg[offset + 1];
+    if (wpf7::isUnavailable(raw)) {
+        invalidateMeasurement(hash_runtime(ei->Name));
+        return;
+    }
+    if (cm->CanId == CanMembers[cm_manager].CanId) observeManagerControl(ei->Name, value);
     updateSensor(*cm, ei, value);
-    return;
+}
+
+static bool writeClockField(const CanMember &cm, const char *field, const char *digits)
+{
+    const char pair[] = {digits[0], digits[1], '\0'};
+    return writeSignal(&cm, field, pair);
 }
 
 void updateTime(CanMember cm, const char *str_time)
 {
-    ESP_LOGI("WRITE UHRZEIT VIA BUTTON", "%s", str_time);
-
-    char stunde[3];
-    char minute[3];
-    char sekunde[3];
-
-    strncpy(stunde, str_time, sizeof(stunde) - 1);
-    stunde[2] = '\0';
-    strncpy(minute, str_time + 3, sizeof(minute) - 1);
-    minute[2] = '\0';
-    strncpy(sekunde, str_time + 6, sizeof(sekunde) - 1);
-    sekunde[2] = '\0';
-    const char *cstunde = stunde;
-    const char *cminute = minute;
-    const char *csekunde = sekunde;
-    ESP_LOGI("WRITE", "Stunde: %s, Minute: %s, Sekunde: %s", cstunde, cminute, csekunde);
-    writeSignal(&cm, "STUNDE", cstunde);
-    readSignal(&cm, "STUNDE");
-    writeSignal(&cm, "MINUTE", cminute);
-    readSignal(&cm, "MINUTE");
-    writeSignal(&cm, "SEKUNDE", csekunde);
-    readSignal(&cm, "SEKUNDE");
+    if (!wpf7::parseTime(str_time)) {
+        ESP_LOGW("TIME_SYNC", "Expected HH:MM:SS, no registers written");
+        return;
+    }
+    clockSnapshot.reset();
+    lastClockPoll.valid = false;
+    if (!writeClockField(cm, "STUNDE", str_time) ||
+        !writeClockField(cm, "MINUTE", str_time + 3) ||
+        !writeClockField(cm, "SEKUNDE", str_time + 6))
+        ESP_LOGW("TIME_SYNC", "Incomplete time write, checking controller clock");
 }
 
 void updateDate(CanMember cm, const char *str_date)
 {
-    ESP_LOGI("WRITE DATUM VIA BUTTON", "%s", str_date);
-    char year[3];
-    char month[3];
-    char day[3];
-
-    strncpy(year, str_date + 2, sizeof(year) - 1);
-    year[2] = '\0';
-    strncpy(month, str_date + 5, sizeof(month) - 1);
-    month[2] = '\0';
-    strncpy(day, str_date + 8, sizeof(day) - 1);
-    day[2] = '\0';
-
-    const char *cyear = year;
-    const char *cmonth = month;
-    const char *cday = day;
-    ESP_LOGI("WRITE", "Year: %s, Month: %s, Day: %s", cyear, cmonth, cday);
-    writeSignal(&cm, "JAHR", cyear);
-    readSignal(&cm, "JAHR");
-    writeSignal(&cm, "MONAT", cmonth);
-    readSignal(&cm, "MONAT");
-    writeSignal(&cm, "TAG", cday);
-    readSignal(&cm, "TAG");
+    if (!wpf7::parseDate(str_date)) {
+        ESP_LOGW("TIME_SYNC", "Expected valid YYYY-MM-DD in 2000..2099, no registers written");
+        return;
+    }
+    clockSnapshot.reset();
+    lastClockPoll.valid = false;
+    if (!writeClockField(cm, "JAHR", str_date + 2) ||
+        !writeClockField(cm, "MONAT", str_date + 5) ||
+        !writeClockField(cm, "TAG", str_date + 8))
+        ESP_LOGW("TIME_SYNC", "Incomplete date write, checking controller clock");
 }
 
 #endif // !defined(HA_DUMMY_BUILD)

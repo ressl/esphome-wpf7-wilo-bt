@@ -258,6 +258,8 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
     RequestKind kind{RequestKind::QUERY};
     uint64_t failure_id{0};
     uint32_t min_delay_ms{120};
+    wilo_protocol::Priority priority{wilo_protocol::Priority::BACKGROUND};
+    wilo_protocol::QueuedSetpoint setpoint;
     bool track_response{false};
     bool is_auth_frame{false};
     bool is_pin_request{false};
@@ -269,11 +271,12 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
     RequestKind kind{RequestKind::QUERY};
     uint64_t failure_id{0};
     uint32_t sent_at_ms{0};
+    uint32_t sequence{0};
   };
 
   static const char *state_to_string_(ProtocolState state);
 
-  void reset_session_state_(bool keep_cached_values);
+  void reset_session_state_();
   void set_protocol_state_(ProtocolState state);
   void publish_status_entities_();
   void publish_decoded_sensors_();
@@ -291,6 +294,9 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
   void queue_failure_detail_read_(uint64_t failure_id);
   void queue_authentication_frame_();
   void queue_write_readback_(uint16_t key);
+  void finish_write_(uint16_t key, bool acknowledged);
+  void reset_mode_inputs_();
+  void expire_measurements_(uint32_t now);
 
   void maybe_schedule_polls_();
   void process_outgoing_queue_();
@@ -302,8 +308,7 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
   void process_complete_envelope_(const wilo_protocol::WiloEnvelope &env);
   void handle_indicate_(const uint8_t *data, size_t len);
   void process_query_response_(uint16_t message_id, const wilo_protocol::CborValue &value);
-  void store_values_in_bucket_(RequestBucket bucket, const std::vector<uint16_t> &query_keys,
-                               const wilo_protocol::CborValue &value);
+  void store_response_(const PendingRequest &query, const wilo_protocol::CborValue &value);
   void handle_active_alarms_list_(const wilo_protocol::CborValue &alarms);
 
   const wilo_protocol::CborValue *find_cached_value_(uint16_t key) const;
@@ -396,18 +401,21 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
   bool air_venting_active_{false};
 
   // Timers
-  uint32_t state_deadline_ms_{0};
-  uint32_t next_tx_at_ms_{0};
-  uint32_t next_live_poll_ms_{0};
-  uint32_t next_config_poll_ms_{0};
-  uint32_t rx_reassembly_started_ms_{0};
+  wilo_protocol::Timer state_timer_;
+  wilo_protocol::Timer tx_timer_;
+  wilo_protocol::Timer live_timer_;
+  wilo_protocol::Timer config_timer_;
+  wilo_protocol::Timer expiry_timer_;
+  wilo_protocol::NotificationReceiver receiver_;
 
   // Queues & caches
-  std::vector<uint8_t> rx_reassembly_buf_;
   std::deque<OutgoingFrame> outgoing_frames_;
   std::map<uint16_t, PendingRequest> pending_requests_;
-  std::map<uint16_t, wilo_protocol::CborValue> static_values_;
-  std::map<uint16_t, wilo_protocol::CborValue> live_values_;
+  uint32_t request_sequence_{0};
+  size_t setpoint_writes_{0};
+  wilo_protocol::ModeChange mode_change_;
+  wilo_protocol::RegisterCache static_values_;
+  wilo_protocol::RegisterCache live_values_;
   std::set<uint64_t> active_failure_ids_;
   std::map<uint64_t, wilo_protocol::FailureDetail> failure_details_;
 };

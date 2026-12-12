@@ -311,6 +311,60 @@ const CborValue *CborValue::find_uint_key(uint64_t key) const {
   return nullptr;
 }
 
+bool RegisterCache::update(const std::vector<uint16_t> &keys, const CborValue &reply, uint32_t sequence,
+                           uint32_t now, bool periodic) {
+  bool accepted = false;
+  for (uint16_t key : keys) {
+    auto previous = this->samples_.find(key);
+    if (previous != this->samples_.end() && static_cast<int32_t>(sequence - previous->second.sequence) <= 0)
+      continue;
+    accepted = true;
+    this->samples_[key] = {sequence, now, periodic};
+    const auto *value = keys.size() == 1 ? &reply : reply.find_uint_key(key);
+    // An unreadable alarm ID cannot be interpreted as an empty fault list.
+    const bool bad_list = key == KEY_ACTIVE_ALARMS && value != nullptr &&
+        (value->type != CborValue::Type::ARRAY ||
+         std::any_of(value->array_values.begin(), value->array_values.end(), [](const CborValue &id) {
+           return id.type != CborValue::Type::UNSIGNED || is_invalid_raw_u32(id.unsigned_value);
+         }));
+    if (value == nullptr || bad_list || value->type == CborValue::Type::NIL ||
+        (value->type == CborValue::Type::UNSIGNED && is_invalid_raw_u32(value->unsigned_value))) {
+      this->values_.erase(key);
+    } else {
+      this->values_[key] = *value;
+    }
+  }
+  return accepted;
+}
+
+void RegisterCache::invalidate(uint16_t key, uint32_t sequence) {
+  this->update({key}, CborValue{}, sequence, 0);
+}
+
+bool RegisterCache::expire(uint32_t now, uint32_t ttl) {
+  bool changed = false;
+  for (auto it = this->values_.begin(); it != this->values_.end();) {
+    const auto &sample = this->samples_.at(it->first);
+    if (sample.periodic && uint32_t(now - sample.received) >= ttl) {
+      it = this->values_.erase(it);
+      changed = true;
+    } else {
+      ++it;
+    }
+  }
+  return changed;
+}
+
+void RegisterCache::clear() {
+  this->values_.clear();
+  this->samples_.clear();
+}
+
+const CborValue *RegisterCache::find(uint16_t key) const {
+  auto it = this->values_.find(key);
+  return it == this->values_.end() ? nullptr : &it->second;
+}
+
 std::vector<uint8_t> build_wilo_envelope(uint8_t channel, const std::vector<uint8_t> &payload) {
   std::vector<uint8_t> frame;
   frame.reserve(4 + payload.size());
@@ -430,7 +484,7 @@ bool parse_wilo_envelope(const uint8_t *data, size_t len, WiloEnvelope *out) {
     return false;
   }
   const uint16_t declared_len = static_cast<uint16_t>(data[2]) | (static_cast<uint16_t>(data[3]) << 8);
-  if (len < static_cast<size_t>(4) + declared_len) {
+  if (data[1] > WILO_ENVELOPE_VERSION || len != static_cast<size_t>(4) + declared_len) {
     return false;
   }
   out->channel = data[0];
@@ -438,6 +492,78 @@ bool parse_wilo_envelope(const uint8_t *data, size_t len, WiloEnvelope *out) {
   out->declared_length = declared_len;
   out->payload.assign(data + 4, data + 4 + declared_len);
   return true;
+}
+
+void NotificationReceiver::clear() {
+  frame_.bytes.clear();
+  frame_.timeout.clear();
+  segments_.clear();
+}
+
+void NotificationReceiver::expire(uint32_t now) {
+  if (frame_.timeout.expired(now)) {
+    segments_.erase(frame_.bytes.front());
+    frame_.bytes.clear();
+    frame_.timeout.clear();
+  }
+  for (auto it = segments_.begin(); it != segments_.end();) {
+    if (it->second.timeout.expired(now)) it = segments_.erase(it);
+    else ++it;
+  }
+}
+
+NotificationReceiver::Result NotificationReceiver::feed(const uint8_t *data, size_t len, uint32_t now,
+                                                         WiloEnvelope *out) {
+  constexpr size_t MAX_BODY = 1024;
+  constexpr uint32_t TIMEOUT_MS = 2000;
+  expire(now);
+  auto &bytes = frame_.bytes;
+  if (!data || !out || !len || len > MAX_BODY + 4 - bytes.size()) {
+    clear();
+    return Result::INVALID;
+  }
+  if (bytes.empty()) frame_.timeout.arm(now, TIMEOUT_MS);
+  bytes.insert(bytes.end(), data, data + len);
+  if (bytes.size() < 4) return Result::MORE;
+
+  const uint8_t channel = bytes[0];
+  const size_t length = bytes[2] | (size_t(bytes[3]) << 8);
+  if (length <= MAX_BODY && bytes.size() < 4 + length) return Result::MORE;
+  WiloEnvelope part;
+  const bool valid = parse_wilo_envelope(bytes.data(), bytes.size(), &part);
+  bytes.clear();
+  frame_.timeout.clear();
+  if (!valid || (channel != WILO_CHANNEL_COAP && channel != WILO_CHANNEL_TRANSPORT && channel != WILO_CHANNEL_AUTH)) {
+    segments_.erase(channel);
+    return Result::INVALID;
+  }
+
+  if (part.version == WILO_ENVELOPE_VERSION) {
+    segments_.erase(channel);
+    *out = std::move(part);
+    return Result::COMPLETE;
+  }
+  if (part.version == 0x02) {
+    auto &first = segments_[channel];
+    first.bytes = std::move(part.payload);
+    first.timeout.arm(now, TIMEOUT_MS);
+    return Result::MORE;
+  }
+  auto pending = segments_.find(channel);
+  if (pending == segments_.end()) return Result::INVALID;
+  auto &body = pending->second.bytes;
+  if (part.payload.size() > MAX_BODY - body.size()) {
+    segments_.erase(pending);
+    return Result::INVALID;
+  }
+  body.insert(body.end(), part.payload.begin(), part.payload.end());
+  if (part.version == 0x01) {
+    pending->second.timeout.arm(now, TIMEOUT_MS);
+    return Result::MORE;
+  }
+  *out = {channel, WILO_ENVELOPE_VERSION, static_cast<uint16_t>(body.size()), std::move(body)};
+  segments_.erase(pending);
+  return Result::COMPLETE;
 }
 
 BootstrapReply parse_bootstrap_or_auth_reply(const WiloEnvelope &env) {
@@ -495,7 +621,7 @@ bool parse_coap_message(const uint8_t *data, size_t len, CoapMessage *out) {
   msg.token.assign(data + 4, data + 4 + tkl);
 
   size_t off = 4 + tkl;
-  uint16_t opt_num = 0;
+  uint32_t opt_num = 0;
   while (off < len) {
     if (data[off] == 0xFF) {
       off++;
@@ -509,8 +635,8 @@ bool parse_coap_message(const uint8_t *data, size_t len, CoapMessage *out) {
     }
 
     const uint8_t hdr = data[off++];
-    uint16_t delta = (hdr >> 4) & 0x0F;
-    uint16_t opt_len = hdr & 0x0F;
+    uint32_t delta = (hdr >> 4) & 0x0F;
+    size_t opt_len = hdr & 0x0F;
     if (delta == 15 || opt_len == 15) {
       return false;
     }
@@ -523,7 +649,7 @@ bool parse_coap_message(const uint8_t *data, size_t len, CoapMessage *out) {
       if (off + 2 > len) {
         return false;
       }
-      delta = static_cast<uint16_t>(269 + ((static_cast<uint16_t>(data[off]) << 8) | data[off + 1]));
+      delta = 269U + ((uint32_t(data[off]) << 8) | data[off + 1]);
       off += 2;
     }
 
@@ -536,14 +662,14 @@ bool parse_coap_message(const uint8_t *data, size_t len, CoapMessage *out) {
       if (off + 2 > len) {
         return false;
       }
-      opt_len = static_cast<uint16_t>(269 + ((static_cast<uint16_t>(data[off]) << 8) | data[off + 1]));
+      opt_len = 269U + ((uint32_t(data[off]) << 8) | data[off + 1]);
       off += 2;
     }
 
-    if (off + opt_len > len) {
+    if (opt_len > len - off || delta > UINT16_MAX - opt_num) {
       return false;
     }
-    opt_num = static_cast<uint16_t>(opt_num + delta);
+    opt_num += delta;
 
     if (opt_num == COAP_OPT_URI_PATH) {
       if (!msg.uri_path.empty()) {
@@ -630,7 +756,7 @@ double decode_setpoint_percent(uint64_t raw) { return (static_cast<double>(raw) 
 
 bool compute_physical_setpoint(uint64_t raw_setpoint, uint64_t control_mode, const CborValue &scale_map,
                                double *out_value) {
-  if (out_value == nullptr) {
+  if (out_value == nullptr || raw_setpoint > 16384 || !is_pressure_mode(control_mode)) {
     return false;
   }
   const CborValue *scale_entry = scale_map.find_uint_key(control_mode);
@@ -638,51 +764,48 @@ bool compute_physical_setpoint(uint64_t raw_setpoint, uint64_t control_mode, con
     return false;
   }
   double max_scale = 0.0;
-  if (!scale_entry->as_number(&max_scale) || max_scale <= 0.0) {
+  if (!scale_entry->as_number(&max_scale) || max_scale <= 0.0 || max_scale >= WILO_INVALID_U32) {
     return false;
   }
   *out_value = (static_cast<double>(raw_setpoint) / 16384.0) * max_scale;
   return true;
 }
 
+// Normalize once. Both units use the same per-mode limits and Q14 rounding.
+static bool encode_normalized_setpoint(double fraction, uint64_t control_mode, const CborValue *min_map,
+                                       const CborValue *max_map, uint16_t *out_raw_q14) {
+  if (out_raw_q14 == nullptr || !std::isfinite(fraction) || !has_manual_setpoint(control_mode) ||
+      min_map == nullptr || max_map == nullptr) return false;
+  const auto *minimum = min_map->find_uint_key(control_mode);
+  const auto *maximum = max_map->find_uint_key(control_mode);
+  double low = 0, high = 0;
+  if (minimum == nullptr || maximum == nullptr || !minimum->as_number(&low) || !maximum->as_number(&high) ||
+      low < 0 || low > high || high > 16384 || low != std::floor(low) || high != std::floor(high)) return false;
+
+  const double raw = std::round(std::clamp(fraction, 0.0, 1.0) * 16384.0);
+  *out_raw_q14 = static_cast<uint16_t>(std::clamp(raw, low, high));
+  return true;
+}
+
 bool encode_physical_setpoint(double physical_value, uint64_t control_mode, const CborValue &scale_map,
                               const CborValue *min_map, const CborValue *max_map, uint16_t *out_raw_q14) {
-  if (out_raw_q14 == nullptr || !std::isfinite(physical_value)) {
-    return false;
-  }
+  if (!is_pressure_mode(control_mode)) return false;
   const CborValue *scale_entry = scale_map.find_uint_key(control_mode);
-  if (scale_entry == nullptr) {
-    return false;
-  }
   double max_scale = 0.0;
-  if (!scale_entry->as_number(&max_scale) || max_scale <= 0.0) {
-    return false;
-  }
+  if (scale_entry == nullptr || !scale_entry->as_number(&max_scale) || max_scale <= 0.0 ||
+      max_scale >= WILO_INVALID_U32) return false;
+  return encode_normalized_setpoint(physical_value / max_scale, control_mode, min_map, max_map, out_raw_q14);
+}
 
-  double min_q14 = 0.0;
-  double max_q14 = 16384.0;
-  if (min_map != nullptr) {
-    if (const CborValue *e = min_map->find_uint_key(control_mode); e != nullptr) {
-      double v = 0.0;
-      if (e->as_number(&v) && v >= 0.0 && v <= 16384.0) {
-        min_q14 = v;
-      }
-    }
-  }
-  if (max_map != nullptr) {
-    if (const CborValue *e = max_map->find_uint_key(control_mode); e != nullptr) {
-      double v = 0.0;
-      if (e->as_number(&v) && v >= min_q14 && v <= 16384.0) {
-        max_q14 = v;
-      }
-    }
-  }
+bool encode_percent_setpoint(double percent, uint64_t control_mode, const CborValue *min_map,
+                             const CborValue *max_map, uint16_t *out_raw_q14) {
+  return encode_normalized_setpoint(percent / 100.0, control_mode, min_map, max_map, out_raw_q14);
+}
 
-  // Exact Wilo-Assistant formula: round((physical_value / max_scale) * 16384.0)
-  const double raw_f = std::round((physical_value / max_scale) * 16384.0);
-  const double clamped = std::clamp(raw_f, min_q14, max_q14);
-  *out_raw_q14 = static_cast<uint16_t>(clamped);
-  return true;
+bool QueuedSetpoint::applicable(const CborValue *current, const CborValue *minimum, const CborValue *maximum) const {
+  uint16_t checked = 0;
+  return current != nullptr && current->type == CborValue::Type::UNSIGNED && current->unsigned_value == mode &&
+         encode_normalized_setpoint(raw / 16384.0, mode, minimum, maximum, &checked) && raw == checked;
 }
 
 bool parse_failure_detail(const CborValue &value, FailureDetail *out) {

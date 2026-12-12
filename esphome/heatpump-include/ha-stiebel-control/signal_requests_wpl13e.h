@@ -17,7 +17,7 @@
 
 // Configurable signal request table for WPL13E model
 // Edit this table to customize which signals are requested and how often
-static const SignalRequest signalRequests[] = {
+extern const SignalRequest signalRequests[] = {
     // ========================================================================
     // TIME AND DATE SIGNALS
     // ========================================================================
@@ -34,7 +34,7 @@ static const SignalRequest signalRequests[] = {
     {"EVU_SPERRE_AKTIV", FREQ_1MIN, cm_manager},
     {"ABTAUUNGAKTIV", FREQ_1MIN, cm_heizmodul},
     {"BETRIEBSART_WP", FREQ_10MIN, cm_manager},
-    {"PROGRAMMSCHALTER", FREQ_10MIN, cm_manager},
+    {"PROGRAMMSCHALTER", FREQ_1MIN, cm_manager},
     {"SOMMERBETRIEB", FREQ_1MIN, cm_manager},
     
     // ========================================================================
@@ -57,7 +57,6 @@ static const SignalRequest signalRequests[] = {
     {"VORLAUFISTTEMP", FREQ_30S, cm_kessel},
     //{"RAUMISTTEMP", FREQ_30S, cm_other},
     //{"VERSTELLTE_RAUMSOLLTEMP", FREQ_30S, cm_other},
-    {"EINSTELL_SPEICHERSOLLTEMP", FREQ_30S, cm_kessel},
     {"EINSTELL_SPEICHERSOLLTEMP", FREQ_30S, cm_manager},
     // {"VERDAMPFERTEMP", FREQ_30S, cm_other},
     // {"SAMMLERSOLLTEMP", FREQ_30S, cm_other},
@@ -109,7 +108,6 @@ static const SignalRequest signalRequests[] = {
    //  {"HEISSGAS_TEMP", FREQ_30S, cm_other},
     {"WPVORLAUFIST", FREQ_30S, cm_kessel},
     {"VERDICHTER", FREQ_30S, cm_heizmodul},
-    {"EINSTELL_SPEICHERSOLLTEMP2", FREQ_30S, cm_kessel},
     {"EINSTELL_SPEICHERSOLLTEMP2", FREQ_30S, cm_manager},
 
     
@@ -147,6 +145,6 @@ static const SignalRequest signalRequests[] = {
 };
 
 // Number of signals in the request table
-#define SIGNAL_REQUEST_COUNT (sizeof(signalRequests) / sizeof(SignalRequest))
+extern const size_t SIGNAL_REQUEST_COUNT_VALUE = sizeof(signalRequests) / sizeof(SignalRequest);
 
 #endif // SIGNAL_REQUESTS_WPL13E_H
