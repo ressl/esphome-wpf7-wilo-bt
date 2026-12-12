@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="556" viewBox="0 0 1000 556" role="img" aria-labelledby="title desc">
+  <title id="title">ESPHome and Home Assistant connections</title>
+  <desc id="desc">The WPM i exchanges data with the ESP32-S3 over Elster CAN at 20 kbit/s. The Wilo pump uses Bluetooth LE. The ESP32-S3 and Home Assistant exchange data over the native API via Wi-Fi. An optional Shelly Pro 3EM sends power and energy readings to Home Assistant.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; fill: #12363d }
+    .name { font-weight: 700; font-size: 30px }
+    .sub { font-size: 24px; fill: #406166 }
+    .link { font-weight: 700; font-size: 24px }
+    .line { fill: none; stroke-width: 4; stroke-linecap: round; stroke-linejoin: round }
+  </style>
+  <rect width="1000" height="556" rx="24" fill="#f0f6f4"/>
+  <g fill="#fff" stroke="#cedfdd" stroke-width="2">
+    <rect x="28" y="30" width="370" height="124" rx="16"/>
+    <rect x="28" y="186" width="370" height="124" rx="16"/>
+    <rect x="28" y="402" width="370" height="124" rx="16"/>
+  </g>
+
+  <!-- Heat pump cabinet, inline circulator and DIN rail meter -->
+  <g class="line" stroke="#945122" transform="translate(55 51)">
+    <rect x="5" y="1" width="52" height="76" rx="5" fill="#ffead8"/>
+    <path d="M5 27h52M14 77v5m34-5v5"/>
+    <rect x="14" y="11" width="16" height="6" rx="1" fill="#945122"/>
+    <circle cx="44" cy="14" r="3"/>
+  </g>
+  <g class="line" stroke="#077c65" transform="translate(86 248)">
+    <path d="M-11-25v-15h22v15m0 50v15h-22V25M-17-39h34M-17 39h34" fill="#dcf7ef"/>
+    <circle r="30" fill="#dcf7ef"/>
+    <circle r="16"/>
+    <path d="M0 0l9-11"/>
+  </g>
+  <g class="line" stroke="#1c639c" transform="translate(86 464)">
+    <rect x="-32" y="-35" width="64" height="70" rx="5" fill="#e5f2fe"/>
+    <path d="M-32-16h64M-32 16h64M-19-25h2m16 0h2m16 0h2M-19 25h2m16 0h2m16 0h2"/>
+    <path d="M4-11-7 1h8l-4 11L8-1H0Z" fill="#1c639c" stroke-width="2"/>
+  </g>
+  <g class="name">
+    <text x="134" y="86">WPF 7</text>
+    <text x="134" y="242" font-size="27">Wilo Stratos PICO</text>
+    <text x="134" y="458">Shelly Pro 3EM</text>
+  </g>
+  <g class="sub">
+    <text x="134" y="119">WPM i controller</text>
+    <text x="134" y="275">Smart Connect BT</text>
+    <text x="134" y="491">Optional meter</text>
+  </g>
+
+  <!-- Each protocol is labelled directly on its data path. -->
+  <g class="line">
+    <path stroke="#b86222" d="M415 92h225m-213-10-12 10 12 10m201-20 12 10-12 10"/>
+    <path stroke="#07816c" d="M415 248h225m-213-10-12 10 12 10m201-20 12 10-12 10"/>
+    <path stroke="#1c6da4" d="M415 464h225m-12-10 12 10-12 10"/>
+  </g>
+  <g text-anchor="middle">
+    <text class="link" x="527" y="74">Elster CAN</text>
+    <text class="sub" x="527" y="130">20 kbit/s</text>
+    <text class="link" x="527" y="230">Bluetooth LE</text>
+    <text class="sub" x="527" y="286">CoAP / CBOR</text>
+    <text class="link" x="527" y="445">Power &amp; energy</text>
+    <text class="sub" x="527" y="502">W / kWh</text>
+  </g>
+
+  <!-- The optional meter connects to Home Assistant, which forwards power. -->
+  <rect x="657" y="30" width="315" height="280" rx="17" fill="#0c343b"/>
+  <g transform="translate(814 114)" stroke-linejoin="round" stroke-linecap="round">
+    <rect x="-84" y="-51" width="168" height="102" rx="9" fill="#174f55" stroke="#7ed7c2" stroke-width="3"/>
+    <path d="M-75-41h150M-75 41h150" fill="none" stroke="#aae7d9" stroke-width="6" stroke-dasharray="1 13.5"/>
+    <path d="M-56-16h23m-23 16h23m-23 16h23m50-31h20v12h23M17 15h24V9h19" fill="none" stroke="#65b7a9" stroke-width="3"/>
+    <rect x="-36" y="-28" width="58" height="56" rx="5" fill="#d1eee7"/>
+    <path d="M-24 11v-22h9v13h9v-13H4v13h7" class="line" stroke="#175259"/>
+    <rect x="-88" y="-17" width="25" height="34" rx="4" fill="#8fbbb9"/>
+    <rect x="49" y="-28" width="26" height="56" rx="4" fill="#71d3a0"/>
+    <path d="M62-17v34" stroke="#0c343b" stroke-width="10" stroke-dasharray="1 16"/>
+  </g>
+  <g text-anchor="middle">
+    <text class="name" x="814" y="213" style="fill:#fff">ESP32-S3</text>
+    <text x="814" y="250" font-size="26" style="fill:#87e8d1">ESPHome</text>
+    <text x="814" y="282" font-size="23" style="fill:#d1e8e9">Heat output &amp; COP</text>
+  </g>
+  <path class="line" stroke="#135c60" d="M690 324v64m-10-52 10-12 10 12m-20 40 10 12 10-12"/>
+  <text x="721" y="364" class="link">Native API • Wi-Fi</text>
+  <rect x="657" y="402" width="315" height="124" rx="16" fill="#d6eeeb" stroke="#8cc8c1" stroke-width="2"/>
+  <text class="name" x="814" y="458" text-anchor="middle">Home Assistant</text>
+  <text class="sub" x="814" y="491" text-anchor="middle">Controls &amp; charts</text>
+</svg>

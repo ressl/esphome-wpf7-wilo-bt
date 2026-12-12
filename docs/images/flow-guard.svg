@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="475" viewBox="0 0 1000 475" role="img" aria-labelledby="title desc">
+  <title id="title">Wilo flow warning during heating demand</title>
+  <desc id="desc">In this example flow falls below 0.75 cubic metres per hour at 5 seconds. The 15-second timer expires at 20 seconds and the warning turns on. Flow rises to 0.76 at 25 seconds, but the warning only clears at 35 seconds when flow reaches 0.78.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; font-size: 24px; fill: #173a40 }
+    .head { font-size: 29px; font-weight: 700 }
+    .label { font-size: 23px; font-weight: 700 }
+    .muted { fill: #46676c; font-size: 22px }
+    .threshold { stroke-dasharray: 9 7; stroke-width: 2.5 }
+    .time { text-anchor: middle; fill: #46676c; font-size: 22px }
+  </style>
+  <rect width="1000" height="475" rx="24" fill="#f0f6f4"/>
+  <text class="head" x="36" y="49">Measured flow (m³/h)</text>
+  <text class="muted" x="963" y="48" text-anchor="end">Example with heating demand</text>
+  <path d="M37 74h926" stroke="#c1d4d3" stroke-width="2"/>
+
+  <!-- One horizontal unit of time is 20 px/s. The blue step line is sampled flow. -->
+  <rect x="150" y="147" width="800" height="180" fill="#fff" rx="7"/>
+  <rect x="550" y="147" width="300" height="180" fill="#fce6d8"/>
+  <path d="M150 173H950M150 308H950" stroke="#ccdcd9" stroke-width="2"/>
+  <path d="M150 203H950" class="threshold" stroke="#087b63"/>
+  <path d="M150 248H950" class="threshold" stroke="#ba5620"/>
+  <g text-anchor="end">
+    <text class="muted" x="131" y="180">0.80</text>
+    <text class="label" x="131" y="211" style="fill:#06634e">0.78</text>
+    <text class="label" x="131" y="256" style="fill:#98421a">0.75</text>
+    <text class="muted" x="131" y="316">0.71</text>
+  </g>
+  <g stroke="#6e9090" stroke-width="2" fill="none" stroke-dasharray="4 5">
+    <path d="M250 147V399M550 147V399M850 147V399"/>
+  </g>
+  <path d="M250 135V119H550V135" fill="none" stroke="#396167" stroke-width="2.5"/>
+  <rect x="294" y="97" width="212" height="39" rx="8" fill="#f0f6f4"/>
+  <text class="label" x="400" y="126" text-anchor="middle">15 s below 0.75</text>
+  <text class="label" x="850" y="126" text-anchor="middle" style="fill:#076353">Clears at 0.78</text>
+  <path stroke="#1a648f" stroke-width="6" fill="none" stroke-linejoin="round" d="M150 173H250V263H350V278H450V263H650V233H850V203H910V188H950"/>
+  <g stroke="#fff" stroke-width="3">
+    <circle cx="250" cy="263" r="8" fill="#1a648f"/>
+    <circle cx="550" cy="263" r="9" fill="#af4b12"/>
+    <circle cx="850" cy="203" r="9" fill="#087b63"/>
+  </g>
+  <path d="M745 236v34" stroke="#98421a" stroke-width="2.5"/>
+  <text class="label" x="745" y="298" text-anchor="middle" style="fill:#863d19">0.76</text>
+
+  <!-- The warning stays latched while measured flow is between the thresholds. -->
+  <text class="label" x="131" y="385" text-anchor="end">Warning</text>
+  <rect x="150" y="351" width="800" height="50" fill="#cce8e2" rx="9"/>
+  <rect x="550" y="351" width="300" height="50" fill="#ad4916"/>
+  <g text-anchor="middle">
+    <text class="label" x="350" y="385">Off</text>
+    <text class="label" x="700" y="385" style="fill:#fff">On</text>
+    <text class="label" x="900" y="385">Off</text>
+  </g>
+  <path d="M150 404v9m100-9v9m300-9v9m300-9v9m100-9v9" stroke="#66898a" stroke-width="2"/>
+  <text x="131" y="444" class="muted" text-anchor="end">Time</text>
+  <text class="time" x="159" y="444">0 s</text>
+  <text class="time" x="250" y="444">5 s</text>
+  <text class="time" x="550" y="444">20 s</text>
+  <text class="time" x="850" y="444">35 s</text>
+  <text class="time" x="945" y="444">40 s</text>
+</svg>

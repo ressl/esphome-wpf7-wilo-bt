@@ -3,12 +3,13 @@
 ![C](https://img.shields.io/badge/C-A8B9CC)
 [![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
 
-Complete open-source **ESPHome + Home Assistant** integration running on a single **ESP32-S3** board that bridges both:
+![Illustration of the indoor heat pump, circulation pump, ESP32-S3 board and Home Assistant dashboard](docs/images/heating-system.webp)
 
-1. **Stiebel Eltron WPF 7** ground-source heat pump (**WPM i** controller) via the **Elster CAN bus** (`ESP32-S3 TWAI`, 20 kbps)
-2. **Wilo Stratos PICO** heating circulation pump equipped with the **Wilo-Smart Connect module BT** (Art.-Nr. `4239241`) via **BLE CoAP/CBOR** (custom ESPHome component `wilo_bt`)
+One **ESP32-S3** connects a **Stiebel Eltron WPF 7** ground-source heat pump and a **Wilo Stratos PICO** circulator to **Home Assistant**. It talks to the WPM i controller over Elster CAN and to the Wilo-Smart Connect module BT over Bluetooth LE.
 
-Because both buses run on the same ESP32-S3, the firmware couples live **Wilo volume flow (`m³/h`)** directly into the **WPF 7 thermal power, live COP, and low-flow protection** calculations — no external flow meter required.
+ESPHome combines the heat pump’s supply and return temperatures with the Wilo’s measured flow to estimate heat output without a separate flow meter. With an electricity meter, it also calculates the live coefficient of performance (COP).
+
+[Hardware and connections](#hardware) · [Quick start](#quick-start) · [Dashboard preview](#dashboard-variants) · [Flow warning](#flow-warning)
 
 ---
 
@@ -47,6 +48,10 @@ Because both buses run on the same ESP32-S3, the firmware couples live **Wilo vo
 
 ## Hardware
 
+[![The ESP32-S3 connects to the WPM i over CAN, the Wilo over Bluetooth LE and Home Assistant over Wi-Fi. The optional Shelly meter feeds Home Assistant.](docs/images/connections.svg)](docs/images/connections.svg)
+
+The ESP32-S3 reads measurements and sends settings over CAN and Bluetooth LE. If you use a Shelly Pro 3EM, Home Assistant forwards its power readings to ESPHome over the native API and tracks energy use in kWh.
+
 | Component | Tested Model | Notes |
 |---|---|---|
 | MCU / CAN Board | Waveshare ESP32-S3-RS485-CAN (`esp32-s3-devkitc-1`, 16 MB Flash, Octal PSRAM) | CAN TX `GPIO15`, RX `GPIO16`, 20 kbps |
@@ -71,6 +76,7 @@ Because both buses run on the same ESP32-S3, the firmware couples live **Wilo vo
 │   ├── packages/                        # Energy/JAZ, PI room control, Wilo protection & alarms
 │   └── dashboard/                       # 3-tab Sections dashboard JSON + generator script
 ├── docs/
+│   ├── images/                          # System illustration and editable SVG diagrams
 │   ├── wilo/                            # Full Wilo BT protocol spec, 206 registers & trouble codes
 │   └── wpf7/                            # Verified WPM i CAN register & relay documentation
 ├── tests/                               # Host-side C++17 & Python unit tests
@@ -137,6 +143,17 @@ The Wilo package also needs the existing `sensor.utility_room_stiebel_eltron_wpf
 
 ## Dashboard variants
 
+[![Illustrated Home Assistant overview with six status cards, a heating circuit chart and estimated COP](docs/images/dashboard.svg)](docs/images/dashboard.svg)
+
+This compact example uses simulated readings. At 0.840 m³/h with a 6 K temperature difference, the estimated heat output is 5.86 kW. Dividing by 1.82 kW of electrical input gives a **COP of 3.22**.
+
+| What to change | Dashboard location |
+| --- | --- |
+| Room temperature target | **Übersicht** → Raumführung |
+| Pump head and control mode | **Wilo Pumpe** → Direktsteuerung (Wilo BT) |
+| Standby head, overrun and flow protection | **Wilo Pumpe** → Automatik & WPF-7-Schutz |
+| Operating mode, room control, reference room (multi-room only) and SG Ready | **Diagnose & Wartung** → Regelung & Sollwerte |
+
 The default JSON targets the single-room package in this repository. `--extra-rooms` expects the existing multi-room controller with `input_select.wpf7_raumfuehrung_modus`, `sensor.wpf_7_fuhrungstemperatur` and its `anzahl_gueltig` attribute. The two sensor IDs must match the rooms used by that controller. Both variants generate the three WPF views only. On a shared dashboard, merge those views by path (`heizung`, `wilo`, `diagnose`) to preserve unrelated views.
 
 The WPM i standstill register `0x01cc` counts down in seconds. The ESPHome sensor reports that raw value with a legacy `min` label. The overview and diagnostics format the raw seconds as minutes and seconds. Other consumers of the native sensor still see the old unit.
@@ -150,6 +167,12 @@ The room card always shows both WPM i readbacks. With the controller enabled, a 
 - **Wilo controls** display pump feedback. After a mode change, wait for fresh mode and limit maps before requesting a new setpoint. The bridge discards queued setpoints if their mode or limits no longer match when BLE credits arrive. Head in metres is enabled only for pressure modes 8, 9, 10, 16 and 17. Constant speed uses percent. Dynamic Adapt has no manual setpoint. Live readings expire after three polling periods (at least 15 seconds) and are cleared on disconnect.
 - **CAN scans** publish a `scan_id` on both `heatingpump/scan/status` and every retained result. Only use hits matching the current status ID. An unavailable value deletes its topic. `stored` counts distinct replayable topics, and `not_stored` counts hits omitted when the 4096-entry replay cache is full.
 - **PacketLogger** groups telemetry by BLE connection and separates reused handles. For multi-session captures, use `analysis.connections[i].latest_values`. `analysis.latest_values` remains available for a single session. The decoder reassembles split ATT notifications and Wilo segments separately. The latest successful read of each register takes precedence over late responses to earlier requests. Write acknowledgements appear in the command history. Malformed packets are listed separately.
+
+### Flow warning
+
+[![Under continuous demand, flow drops below 0.75 m³/h at 5 seconds. The warning starts at 20 seconds, stays on at 0.76 and clears at 0.78 m³/h.](docs/images/flow-guard.svg)](docs/images/flow-guard.svg)
+
+The first low reading starts a 15-second timer. In this example, flow rises to 0.76 m³/h after the warning appears. That is above the trigger threshold but below the recovery threshold. The [firmware](esphome/heatpump-include/ha-stiebel-control/wpf7_logic.h) clears it at 0.78 m³/h or on confirmed idle. A missing measurement interrupts the timer but preserves an active warning.
 
 ## Integration checks
 

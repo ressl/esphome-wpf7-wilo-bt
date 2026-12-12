@@ -1,0 +1,106 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="688" viewBox="0 0 1000 688" role="img" aria-labelledby="title desc" lang="de">
+  <title id="title">Heizungsübersicht mit Beispieldaten</title>
+  <desc id="desc">Der Verdichter läuft. Bei einem Durchfluss von 0,840 Kubikmetern pro Stunde und einer Spreizung von 6 Kelvin ergibt sich mit 1820 Watt Stromaufnahme ein COP von 3,22. Der Verlauf zeigt Vorlauf, Rücklauf und den Puffersollwert.</desc>
+  <style>
+    text { font-family: Arial, Helvetica, sans-serif; font-size: 23px; fill: #c9d4d6 }
+    .title { font-weight: 700; font-size: 26px; fill: #f5fafb }
+    .item { font-weight: 700; font-size: 23px; fill: #f5fafb }
+    .axis { font-size: 20px; fill: #b3c3c6 }
+    .icon { fill: none; stroke-linejoin: round; stroke-linecap: round; stroke-width: 3.4 }
+    .card { fill: #1c262b; stroke: #344247; stroke-width: 1.5 }
+  </style>
+  <rect width="1000" height="688" rx="22" fill="#0e171b"/>
+  <path d="M22 0h956q22 0 22 22v48H0V22Q0 0 22 0Z" fill="#1c262b"/>
+  <path d="M0 70h1000" stroke="#364449" stroke-width="2"/>
+  <path d="M28 69h158" stroke="#62d6c5" stroke-width="5"/>
+  <text x="48" y="44" class="item">Übersicht</text>
+  <text x="221" y="44">Wilo Pumpe</text>
+  <text x="405" y="44">Diagnose &amp; Wartung</text>
+  <text x="970" y="43" class="axis" style="fill:#88dfd3;letter-spacing:3px" text-anchor="end">BEISPIEL</text>
+
+  <text class="title" x="30" y="115">Aktuell</text>
+  <g class="card">
+    <rect x="30" y="135" width="304" height="100" rx="17"/>
+    <rect x="348" y="135" width="304" height="100" rx="17"/>
+    <rect x="666" y="135" width="304" height="100" rx="17"/>
+    <rect x="30" y="249" width="304" height="100" rx="17"/>
+    <rect x="348" y="249" width="304" height="100" rx="17"/>
+    <rect x="666" y="249" width="304" height="100" rx="17"/>
+  </g>
+  <g class="icon">
+    <g transform="translate(74 185)" stroke="#ff995b">
+      <rect x="-17" y="-23" width="34" height="46" rx="4"/>
+      <path d="M-16-9h32M-9-16h6M8-16h1M-8 11V3M0 15V-1M8 11V3"/>
+    </g>
+    <g transform="translate(392 185)" stroke="#ff995b">
+      <path d="M-21 0 0-19 14-6M-15-5v20h12M6 2v8a8 8 0 1 0 10 0V2a5 5 0 1 0-10 0Z"/>
+      <path d="M11 6v10"/>
+    </g>
+    <path d="M710 161h16l-11 19h13l-24 30 5-23h-14Z" fill="#ffcc65"/>
+    <g transform="translate(74 299)" stroke="#77dc97">
+      <rect x="-9" y="-20" width="18" height="13" rx="2"/>
+      <rect x="-21" y="8" width="14" height="12" rx="2"/>
+      <rect x="7" y="8" width="14" height="12" rx="2"/>
+      <path d="M0-7v7m-14 8V0h28v8"/>
+    </g>
+    <g transform="translate(392 299)" stroke="#4cd6bf">
+      <path d="M-6-15v-8h12v8m-12 30v8H6v-8M-10-23h20M-10 23h20"/>
+      <circle r="16"/><circle r="7"/><path d="m1-1 5-5"/>
+    </g>
+    <g transform="translate(710 299)" stroke="#4cd6bf">
+      <circle cx="-5" cy="-6" r="9"/>
+      <path d="M-5-20v-4m-14 18h-4M9-6h4M-15-16l-3-3M5-16l3-3M-15 4l-3 3m32-3L4 15h8l-4 9 12-13h-9Z"/>
+    </g>
+  </g>
+  <g>
+    <text class="item" x="118" y="178">Heizbetrieb</text>
+    <text x="118" y="211">Verdichter läuft</text>
+    <text class="item" x="436" y="178">Raum · Ist / Ziel</text>
+    <text x="436" y="211">21,4 / 21,5 °C</text>
+    <text class="item" x="754" y="178">Stromaufnahme</text>
+    <text x="754" y="211">1820 W</text>
+    <text class="item" x="118" y="292">CAN-Daten</text>
+    <text x="118" y="325">4/4 aktuell</text>
+    <text class="item" x="436" y="292">Wilo · bereit</text>
+    <text x="436" y="325">0,840 m³/h</text>
+    <text class="item" x="754" y="292">SG Ready</text>
+    <text x="754" y="325">2 - Normal</text>
+  </g>
+
+  <text x="30" y="398" class="title">Heizkreis · 24 h</text>
+  <text x="666" y="398" class="title">Leistung &amp; Taktung</text>
+  <rect x="30" y="418" width="622" height="241" rx="17" class="card"/>
+  <g class="axis">
+    <path d="M111 459H625M111 517H625M111 575H625" stroke="#47585d" stroke-width="2" stroke-dasharray="5 6"/>
+    <text class="axis" x="50" y="466">36°</text>
+    <text class="axis" x="50" y="524">31°</text>
+    <text class="axis" x="50" y="582">26°</text>
+    <text class="axis" x="111" y="607" text-anchor="middle">00:00</text>
+    <text class="axis" x="240" y="607" text-anchor="middle">06:00</text>
+    <text class="axis" x="368" y="607" text-anchor="middle">12:00</text>
+    <text class="axis" x="497" y="607" text-anchor="middle">18:00</text>
+    <text class="axis" x="625" y="607" text-anchor="end">24:00</text>
+  </g>
+  <g class="icon" stroke-width="4">
+    <path stroke="#ff995b" d="M111 517l12-5 8-36 8-13 8 15 15 25 17 8 10-34 9-12 8 21 17 19 13 6 9-33 9-14 9 16 13 21 17 10 10-36 9-12 8 16 12 19 19 12 8-33 9-11 8 18 12 18 21 12 12 3 11-31 9-12 8 14 12 19 18 11 14 2 14-31 7-11 10 16 13 20 15 7 16 1 10-37 8-11 12 21 12 14 7 3L620 481 625 470.6"/>
+    <path stroke="#57bfff" d="M111 568l12-3 16-30 14 13 26 18 19-30 15 16 23 12 18-29 16 15 23 14 19-30 16 16 23 13 17-28 17 15 24 14 12 2 20-26 15 13 23 13 14 2 21-27 13 12 25 15 16 1 18-31 16 15 14 8L620 547 625 540.2"/>
+    <path stroke="#4cd6bf" d="M111 546h130v-3h96v2h69v5h59v2h51v-2h53v-4h56"/>
+  </g>
+  <circle cx="121" cy="635" r="7" fill="#ff995b"/>
+  <text class="axis" x="138" y="641">Vorlauf</text>
+  <circle cx="274" cy="635" r="7" fill="#57bfff"/>
+  <text class="axis" x="291" y="641">Rücklauf</text>
+  <circle cx="440" cy="635" r="7" fill="#4cd6bf"/>
+  <text class="axis" x="457" y="641">Puffer-Soll</text>
+  <rect class="card" x="666" y="418" width="304" height="110" rx="17"/>
+  <rect class="card" x="666" y="542" width="304" height="117" rx="17"/>
+  <g class="icon" transform="translate(710 473)" stroke="#4cd6bf">
+    <path d="M-17 11a20 20 0 1 1 34 0ZM0 3l10-14"/>
+    <circle cy="3" r="3"/>
+  </g>
+  <path class="icon" transform="translate(710 599)" stroke="#ff995b" d="M-1-23Q2-11-9-4L-13-10Q-28 17-2 22Q25 21 12-7L10 1Q9-16-1-23Z"/>
+  <text class="item" x="754" y="467">Live-COP</text>
+  <text x="754" y="499">3,22 · Wilo Live</text>
+  <text class="item" x="754" y="594">Wärmeleistung</text>
+  <text x="754" y="626">5,86 kW</text>
+</svg>
