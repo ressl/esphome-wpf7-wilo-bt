@@ -37,14 +37,14 @@ Heat output and COP are estimates based on the available measurements.
 
 ### 3. Live WPF 7 ↔ Wilo Coupling & Home Assistant Automation (`homeassistant/`)
 - **Live thermal power and COP** use fresh Wilo flow including `0 m³/h`. If flow is unavailable, the heat estimate and derived COP use the labelled `0.90 m³/h` fallback. The minimum-flow guard always requires a measurement. `thermal_power_live` reports zero at idle, and is unavailable when the compressor state or a required temperature is unknown. Missing electrical power suppresses COP while a confirmed compressor run still allows thermal power estimation.
-- **Home Assistant Packages ([homeassistant/packages/](homeassistant/packages/)):**
+- **Home Assistant Packages ([homeassistant/packages/](https://github.com/ressl/esphome-wpf7-wilo-bt/tree/main/homeassistant/packages)):**
   - `heizung.yaml`: Utility meters for electricity, thermal energy (Riemann left integration), Wilo auxiliary energy, daily/monthly/year-to-date performance factors (**AZ / JAZ**), rolling 7/30-day balances, compressor runtime and start counters.
   - `wpf7_wilo_steuerung.yaml`:
     - **Minimum-flow protection** warns after 15 continuous seconds below `0.75 m³/h` during demand. When enabled, it requests a `0.5 m` increase up to `3.5 m` with fresh telemetry in pressure mode. A missing reading leaves an active warning in place. It clears at `0.78 m³/h` or confirmed idle.
     - **Standby setback** requests operating head when demand is observed. CAN polling, HA and BLE introduce latency, so a fixed lead time before compressor start cannot be guaranteed. The overrun timer starts when brine pump, compressor relay, burner, Shelly demand above 200 W and low-flow alarm are all clear. Unknown inputs prevent a reduction.
     - **Fault & Backup Heater Alerts:** Persistent notifications on active WPM i faults (`0x0001`) or DHC1/DHC2 backup heater activation.
   - `wpf7_raumfuehrung.yaml`: Slow PI room-temperature controller that shifts `RAUMSOLLTEMP_I` / `_NACHT` without needing physical FEK/FE7 hardware.
-- **3-Tab Home Assistant Sections Dashboard ([homeassistant/dashboard/](homeassistant/dashboard/)):**
+- **3-Tab Home Assistant Sections Dashboard ([homeassistant/dashboard/](https://github.com/ressl/esphome-wpf7-wilo-bt/tree/main/homeassistant/dashboard)):**
   - *Übersicht* shows demand, room target and measured temperature, power, CAN freshness, pump and SG Ready status. It flags pending resets, controller faults, mismatched setpoints and low flow. Separate charts show rooms, heating circuit, flow, efficiency, daily balances and the weekly heating curve.
   - *Wilo Pumpe* shows flow under load, direct BT controls, protection and standby controls, the 24-hour pump chart and BLE diagnostics.
   - *Diagnose & Wartung* contains operating mode, room control, SG Ready, reset status, the R410A circuit, WPM i relays and CAN/ESP32 diagnostics.
@@ -129,7 +129,7 @@ The flow reserve compares the current reading with the 0.75 m³/h warning thresh
 
 The Wilo package also needs the existing `sensor.utility_room_stiebel_eltron_wpf_7_wilo_regelungsart_code`. It creates `sensor.wpf7_gesamtanforderung`, `sensor.wpf7_fehlertext` and `binary_sensor.wpf7_wilo_bereit`. Choose the operating and standby setpoints, overrun time and protection switches explicitly when setting up the packages.
 
-1. Copy the files from [homeassistant/packages/](homeassistant/packages/) into your Home Assistant `/config/packages/` directory and enable packages in `configuration.yaml`:
+1. Copy the files from [homeassistant/packages/](https://github.com/ressl/esphome-wpf7-wilo-bt/tree/main/homeassistant/packages) into your Home Assistant `/config/packages/` directory and enable packages in `configuration.yaml`:
    ```yaml
    homeassistant:
      packages: !include_dir_named packages
