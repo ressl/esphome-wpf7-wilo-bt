@@ -1,5 +1,4 @@
-# ESPHome Integration: Stiebel Eltron WPF 7 (WPM i CAN) + Wilo Stratos PICO (BT Smart Connect)
-<!-- ressl-badges -->
+# Stiebel Eltron WPF 7 and Wilo Stratos PICO with ESPHome
 ![C](https://img.shields.io/badge/C-A8B9CC)
 
 ![Illustration of the indoor heat pump, circulation pump, ESP32-S3 board and Home Assistant dashboard](docs/images/heating-system.webp)
@@ -9,6 +8,13 @@ One **ESP32-S3** connects a **Stiebel Eltron WPF 7** ground-source heat pump and
 ESPHome combines the heat pump’s supply and return temperatures with the Wilo’s measured flow to estimate heat output without a separate flow meter. With an electricity meter, it also calculates the live coefficient of performance (COP).
 
 [Hardware and connections](#hardware) · [Quick start](#quick-start) · [Dashboard preview](#dashboard-variants) · [Flow warning](#flow-warning)
+
+[Agent guide](https://github.com/ressl/esphome-wpf7-wilo-bt/blob/main/AGENTS.md) · [Documentation index](https://ressl.github.io/esphome-wpf7-wilo-bt/llms.txt)
+
+**Choose your starting point.** For a new build, check the controller, pump
+module and board against the hardware list first. If the sensors already
+report to Home Assistant, start with the [dashboard variants](#dashboard-variants).
+Heat output and COP are estimates based on the available measurements.
 
 ---
 
@@ -212,11 +218,10 @@ Licensed under the **GNU Lesser General Public License v3.0 (LGPL-3.0)** — see
 
 ---
 
-<!-- ressl-footer -->
-
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-support-ffdd00?logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/ressl)
-
 **Robert Ressl** · [ressl.ch](https://ressl.ch) · [@ressl](https://github.com/ressl)
 
-If this project is useful to you, consider supporting development: [Buy Me a Coffee](https://buymeacoffee.com/ressl).
+## Support the project
 
+If this helped you, [star the repository](https://github.com/ressl/esphome-wpf7-wilo-bt) to help others find it.
+You can also support ongoing work through [GitHub Sponsors](https://github.com/sponsors/ressl)
+or [Buy Me a Coffee](https://buymeacoffee.com/ressl). Both are optional.

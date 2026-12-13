@@ -1,0 +1,13 @@
+# WPF 7 and Wilo with ESPHome
+
+> An ESP32-S3 reads a Stiebel Eltron heat pump and a Wilo circulation pump for Home Assistant dashboards and heat-output estimates.
+
+## Documentation
+
+- [README](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/README.md): What the project does and how to get started.
+- [Agent guide](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/AGENTS.md): Repository layout, constraints and verification steps.
+- [Wilo notes](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/docs/wilo/PROTOCOL_SPEC.md): Bluetooth component reference.
+- [WPM i notes](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/docs/wpf7/WPM_I_REGISTERS.md): Controller measurement reference.
+- [Accessibility](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/ACCESSIBILITY.md): Current limitations and how to report a barrier.
+- [Security policy](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/SECURITY.md): How to report a concern privately.
+- [Licence](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/LICENSE): Licence text for this project.

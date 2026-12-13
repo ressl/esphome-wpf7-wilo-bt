@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest an improvement to the ESPHome configuration or Home Assistant dashboard.
+body:
+- type: markdown
+  attributes:
+    value: This issue is public. English and German are welcome. Remove addresses, pairing data, secrets, room names, private telemetry
+      and location information. For a confidential report, follow the [security policy](https://github.com/ressl/esphome-wpf7-wilo-bt/security/policy).
+- type: textarea
+  id: goal
+  attributes:
+    label: What would you like to do?
+    description: Which display, sensor or Home Assistant workflow would you like to improve?
+  validations:
+    required: true
+- type: textarea
+  id: outcome
+  attributes:
+    label: What would a good result look like?
+    description: Describe the change you would notice in your workflow.
+  validations:
+    required: true
+- type: textarea
+  id: current
+  attributes:
+    label: How do you handle it today?
+    description: Describe any workaround or limitation.
