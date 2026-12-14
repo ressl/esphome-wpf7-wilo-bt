@@ -11,12 +11,18 @@ ESPHome combines the heat pump’s supply and return temperatures with the Wilo�
 
 [Agent guide](https://github.com/ressl/esphome-wpf7-wilo-bt/blob/main/AGENTS.md) · [Documentation index](https://ressl.github.io/esphome-wpf7-wilo-bt/llms.txt)
 
+**Unversioned** · [Changelog](CHANGELOG.md) · [Checks](https://github.com/ressl/esphome-wpf7-wilo-bt/actions/workflows/project.yml)
+
 **Choose your starting point.** For a new build, check the controller, pump
 module and board against the hardware list first. If the sensors already
 report to Home Assistant, start with the [dashboard variants](#dashboard-variants).
 Heat output and COP are estimates based on the available measurements.
 
 ---
+
+## Trace a heat-output estimate
+
+Follow the supply and return temperatures from the heat pump and the flow from the circulation pump in the [dashboard example](#dashboard-variants). Compare a period with steady flow to a period with no flow. Treat the result as an estimate.
 
 ## Key Features
 

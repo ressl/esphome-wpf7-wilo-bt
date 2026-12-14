@@ -1,0 +1,33 @@
+name: Project maintenance
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "10 6 * * 2"
+
+permissions:
+  contents: read
+
+jobs:
+  documents:
+    name: Project checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ressl/.github/project-checks@9b3abcb83ca5d36ce42f20208f8bea1dc4857e49
+        with:
+          online: ${{ github.event_name == 'schedule' }}
+      - name: Run offline analyzer tests
+        run: python3 -m unittest discover -s tests -v
+      - name: Run protocol and heat pump logic tests
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -Icomponents/wilo_bt components/wilo_bt/wilo_protocol.cpp tests/test_wilo_protocol.cpp -o "$RUNNER_TEMP/wilo"
+          "$RUNNER_TEMP/wilo"
+          c++ -std=c++17 -Wall -Wextra -Werror tests/test_wpf7_logic.cpp -o "$RUNNER_TEMP/wpf7"
+          "$RUNNER_TEMP/wpf7"

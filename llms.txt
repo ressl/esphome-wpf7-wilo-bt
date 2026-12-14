@@ -11,3 +11,6 @@
 - [Accessibility](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/ACCESSIBILITY.md): Current limitations and how to report a barrier.
 - [Security policy](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/SECURITY.md): How to report a concern privately.
 - [Licence](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/LICENSE): Licence text for this project.
+## More documentation
+
+- [Changelog](https://raw.githubusercontent.com/ressl/esphome-wpf7-wilo-bt/main/CHANGELOG.md)
