@@ -2759,34 +2759,6 @@ static bool writeClockField(const CanMember &cm, const char *field, const char *
     return writeSignal(&cm, field, pair);
 }
 
-void updateTime(CanMember cm, const char *str_time)
-{
-    if (!wpf7::parseTime(str_time)) {
-        ESP_LOGW("TIME_SYNC", "Expected HH:MM:SS, no registers written");
-        return;
-    }
-    clockSnapshot.reset();
-    lastClockPoll.valid = false;
-    if (!writeClockField(cm, "STUNDE", str_time) ||
-        !writeClockField(cm, "MINUTE", str_time + 3) ||
-        !writeClockField(cm, "SEKUNDE", str_time + 6))
-        ESP_LOGW("TIME_SYNC", "Incomplete time write, checking controller clock");
-}
-
-void updateDate(CanMember cm, const char *str_date)
-{
-    if (!wpf7::parseDate(str_date)) {
-        ESP_LOGW("TIME_SYNC", "Expected valid YYYY-MM-DD in 2000..2099, no registers written");
-        return;
-    }
-    clockSnapshot.reset();
-    lastClockPoll.valid = false;
-    if (!writeClockField(cm, "JAHR", str_date + 2) ||
-        !writeClockField(cm, "MONAT", str_date + 5) ||
-        !writeClockField(cm, "TAG", str_date + 8))
-        ESP_LOGW("TIME_SYNC", "Incomplete date write, checking controller clock");
-}
-
 #endif // !defined(HA_DUMMY_BUILD)
 
 #endif // ha_stiebel_control_H

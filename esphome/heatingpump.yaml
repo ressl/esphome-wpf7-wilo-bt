@@ -107,6 +107,11 @@
 #  - correct CAN decoding, diagnostics, power calculations and clock sync
 #
 
+# 2.9.4-wpf7.1 (2026-12-28)
+#  - clock sync: one write at a time, read back and retry; 03:10 instead of 03:00
+#  - MQTT publishes from its own task, so a stalled network cannot trip the watchdog
+#
+
 packages:
   native_sensors: !include heatpump-include/native_sensors.yaml
   can_diagnostics: !include heatpump-include/can_diagnostics.yaml
@@ -125,7 +130,7 @@ esphome:
   friendly_name: "Stiebel Eltron WPF 7"
   project:
     name: "ressl.esphome-wpf7-wilo-bt"
-    version: "2.9.3-wpf7.1"
+    version: "2.9.4-wpf7.1"
   on_boot:
     - priority: -100
       then:
@@ -210,30 +215,75 @@ time:
     id: homeassistant_time
     timezone: Europe/Zurich
     on_time:
-      # Sync clock to WPM i daily at 03:00
-      - seconds: 0
-        minutes: 0
+      # Check and sync the WPM i clock daily, away from the full hour (hour rollover while writing)
+      - seconds: 5
+        minutes: 10
         hours: 3
         then:
           - script.execute: sync_wpm_clock
 
+globals:
+  - id: wpm_clock_seen          # last clock reading before a fresh one was requested
+    type: std::string
+
 script:
+  # The WPM i drops some of several writes sent back to back. A lost minute or hour left the
+  # clock up to one hour off. So: read the clock, write one field at a time only if it is wrong,
+  # read again, at most five attempts.
   - id: sync_wpm_clock
     mode: single
     then:
-      - lambda: |-
-          auto now = id(homeassistant_time).now();
-          if (!now.is_valid() || now.year < 2000 || now.year > 2099) return;
-          char time_str[12];
-          if (snprintf(time_str, sizeof(time_str), "%02d:%02d:%02d", now.hour, now.minute, now.second) != 8) return;
-          updateTime(CanMembers[cm_manager], time_str);
-      - delay: 500ms
-      - lambda: |-
-          auto now = id(homeassistant_time).now();
-          if (!now.is_valid() || now.year < 2000 || now.year > 2099) return;
-          char date_str[14];
-          if (snprintf(date_str, sizeof(date_str), "%04d-%02d-%02d", now.year, now.month, now.day_of_month) != 10) return;
-          updateDate(CanMembers[cm_manager], date_str);
+      - repeat:
+          count: 6              # five attempts plus the final check
+          then:
+            - lambda: |-
+                id(wpm_clock_seen) = id(uhrzeit).state;
+                clockSnapshot.reset();
+                lastClockPoll.valid = false;
+            - wait_until:
+                condition:
+                  lambda: 'return id(uhrzeit).state != id(wpm_clock_seen);'
+                timeout: 45s
+            - if:
+                condition:
+                  lambda: |-
+                    // true: fresh reading available and clock or date is wrong
+                    auto now = id(homeassistant_time).now();
+                    if (!now.is_valid() || now.year < 2000 || now.year > 2099) return false;
+                    const std::string &t = id(uhrzeit).state;
+                    if (t == id(wpm_clock_seen) || !wpf7::parseTime(t.c_str())) {
+                      ESP_LOGW("TIME_SYNC", "No fresh clock reading, nothing written");
+                      return false;
+                    }
+                    const int shown = wpf7::twoDigits(t.c_str()) * 3600 + wpf7::twoDigits(t.c_str() + 3) * 60 + wpf7::twoDigits(t.c_str() + 6);
+                    int off = shown - (now.hour * 3600 + now.minute * 60 + now.second);
+                    if (off > 43200) off -= 86400;
+                    if (off < -43200) off += 86400;
+                    char d[14];
+                    snprintf(d, sizeof(d), "%04d-%02d-%02d", now.year, now.month, now.day_of_month);
+                    const bool wrong = off < -20 || off > 20 || id(datum).state != d;
+                    ESP_LOGI("TIME_SYNC", "Check %d: controller %s %s, offset %d s%s", int(iteration) + 1,
+                             id(datum).state.c_str(), t.c_str(), off, wrong ? "" : ", ok");
+                    if (wrong && iteration >= 5) ESP_LOGW("TIME_SYNC", "Clock still wrong after five attempts");
+                    return wrong && iteration < 5;
+                then:
+                  # no minute rollover may happen between the writes
+                  - wait_until:
+                      lambda: |-
+                        auto now = id(homeassistant_time).now();
+                        return now.second >= 5 && now.second <= 35;
+                  - lambda: 'char v[4]; snprintf(v, sizeof(v), "%02d", id(homeassistant_time).now().second); writeClockField(CanMembers[cm_manager], "SEKUNDE", v);'
+                  - delay: 2500ms
+                  - lambda: 'char v[4]; snprintf(v, sizeof(v), "%02d", id(homeassistant_time).now().minute); writeClockField(CanMembers[cm_manager], "MINUTE", v);'
+                  - delay: 2500ms
+                  - lambda: 'char v[4]; snprintf(v, sizeof(v), "%02d", id(homeassistant_time).now().hour); writeClockField(CanMembers[cm_manager], "STUNDE", v);'
+                  - delay: 2500ms
+                  - lambda: 'char v[4]; snprintf(v, sizeof(v), "%02d", id(homeassistant_time).now().year % 100); writeClockField(CanMembers[cm_manager], "JAHR", v);'
+                  - delay: 2500ms
+                  - lambda: 'char v[4]; snprintf(v, sizeof(v), "%02d", id(homeassistant_time).now().month); writeClockField(CanMembers[cm_manager], "MONAT", v);'
+                  - delay: 2500ms
+                  - lambda: 'char v[4]; snprintf(v, sizeof(v), "%02d", id(homeassistant_time).now().day_of_month); writeClockField(CanMembers[cm_manager], "TAG", v);'
+                  - delay: 2500ms
 
 #########################################
 #                                       #
@@ -267,6 +317,8 @@ mqtt:
   username: !secret mqtt_username
   password: !secret mqtt_password
   id: mqtt_client
+  # publish from a separate task: a stalled network must not block the main loop (task watchdog)
+  idf_send_async: true
   discovery: false
   discovery_prefix: homeassistant
   birth_message:
@@ -319,16 +371,6 @@ text_sensor:
       name: "Reset-Grund"
       entity_category: diagnostic
 
-  - platform: homeassistant
-    name: "Wärmepumpe Datum Setpoint"
-    id: warmepumpe_datum
-    entity_id: input_datetime.heatingpump_date
-
-  - platform: homeassistant
-    name: "Wärmepumpe Uhrzeit Setpoint"
-    id: warmepumpe_uhrzeit
-    entity_id: input_datetime.heatingpump_time
-
   - platform: template
     name: "DATUM"
     id: DATUM
@@ -353,8 +395,7 @@ button:
     icon: "mdi:clock-check"
     on_press:
       then:
-        lambda: |-
-          updateTime(CanMembers[cm_manager], id(warmepumpe_uhrzeit).state.c_str());
+        - script.execute: sync_wpm_clock
 
   - platform: template
     name: "Update Datum"
@@ -362,8 +403,7 @@ button:
     icon: "mdi:calendar-check"
     on_press:
       then:
-        lambda: |-
-          updateDate(CanMembers[cm_manager], id(warmepumpe_datum).state.c_str());
+        - script.execute: sync_wpm_clock
 
   - platform: restart
     name: "Restart"
