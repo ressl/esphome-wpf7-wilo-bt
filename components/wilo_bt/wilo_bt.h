@@ -392,6 +392,8 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
   uint8_t initial_credit_writes_completed_{0};
   uint16_t pending_rx_credit_writes_{0};
   bool rx_credit_in_flight_{false};
+  uint8_t rx_chunks_since_grant_{0};
+  uint32_t last_rx_chunk_at_ms_{0};
   bool got_initial_tx_credits_{false};
   bool encryption_ready_{false};
   bool services_discovered_{false};

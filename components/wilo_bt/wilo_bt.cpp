@@ -66,6 +66,10 @@ static constexpr uint32_t FLOW_INIT_TIMEOUT_MS = 2000;
 static constexpr uint32_t BOOTSTRAP_TIMEOUT_MS = 2000;
 static constexpr uint32_t AUTH_TIMEOUT_MS = 10000;
 static constexpr uint32_t REQUEST_STALE_TIMEOUT_MS = 15000;
+// How long an unanswered request holds back the next one
+static constexpr uint32_t REQUEST_IN_FLIGHT_TIMEOUT_MS = 5000;
+// Return exactly as many RX credits as the pump has used, in blocks of this size
+static constexpr uint8_t RX_CREDIT_REFILL = 12;
 static constexpr size_t MAX_OUTGOING_QUEUE_SIZE = 48;
 
 // Auth entity callbacks
@@ -331,7 +335,12 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
       }
       if (param->notify.handle == this->rx_data_handle_) {
         this->handle_notify_chunk_(param->notify.value, param->notify.value_len);
-        this->queue_rx_credit_grant_(1);
+        this->last_rx_chunk_at_ms_ = millis();
+        // Granting more than was used lets the pump's credit balance grow without limit.
+        if (++this->rx_chunks_since_grant_ >= RX_CREDIT_REFILL) {
+          this->rx_chunks_since_grant_ = 0;
+          this->queue_rx_credit_grant_(1);
+        }
       } else if (param->notify.handle == this->rx_credits_handle_) {
         this->handle_indicate_(param->notify.value, param->notify.value_len);
       }
@@ -661,6 +670,7 @@ void WiloBtComponent::reset_session_state_() {
   this->initial_credit_writes_completed_ = 0;
   this->pending_rx_credit_writes_ = 0;
   this->rx_credit_in_flight_ = false;
+  this->rx_chunks_since_grant_ = 0;
   this->got_initial_tx_credits_ = false;
   this->encryption_ready_ = false;
   this->services_discovered_ = false;
@@ -910,6 +920,11 @@ void WiloBtComponent::process_outgoing_queue_() {
     for (const auto &entry : this->pending_requests_)
       if (entry.second.kind == RequestKind::WRITE) return;
   }
+  // The pump module may drop the link when more than one request is open.
+  if (this->outgoing_frames_.front().track_response) {
+    for (const auto &entry : this->pending_requests_)
+      if (now - entry.second.sent_at_ms < REQUEST_IN_FLIGHT_TIMEOUT_MS) return;
+  }
   OutgoingFrame frame = std::move(this->outgoing_frames_.front());
   this->outgoing_frames_.pop_front();
 
@@ -981,6 +996,13 @@ void WiloBtComponent::expire_stale_requests_() {
         ESP_LOGW(TAG, "Expiring unanswered CoAP request mid=0x%04X", it->first);
       }
       it = this->pending_requests_.erase(it);
+      // A completely silent pump may have run out of credits.
+      if (now - this->last_rx_chunk_at_ms_ >= REQUEST_STALE_TIMEOUT_MS) {
+        ESP_LOGW(TAG, "No data from pump for %u s, granting new RX credits.",
+                 static_cast<unsigned>((now - this->last_rx_chunk_at_ms_) / 1000));
+        this->last_rx_chunk_at_ms_ = now;
+        this->queue_rx_credit_grant_(1);
+      }
     } else {
       ++it;
     }
@@ -1006,8 +1028,6 @@ void WiloBtComponent::handle_indicate_(const uint8_t *data, size_t len) {
         this->pending_rx_credit_writes_ == 0 && !this->rx_credit_in_flight_) {
       this->queue_rx_credit_grant_(1);
     }
-  } else {
-    this->queue_rx_credit_grant_(1);
   }
 }
 
@@ -1437,7 +1457,8 @@ bool WiloBtComponent::send_tx_credit_grant_() {
   if (client == nullptr || this->tx_credits_handle_ == 0 || client->get_conn_id() == esp32_ble_client::UNSET_CONN_ID) {
     return false;
   }
-  uint8_t credit = wilo_protocol::WILO_RX_CREDIT_GRANT;
+  uint8_t credit = this->protocol_state_ == ProtocolState::FLOW_INIT ? wilo_protocol::WILO_RX_CREDIT_GRANT
+                                                                     : RX_CREDIT_REFILL;
   const esp_err_t err =
       esp_ble_gattc_write_char(client->get_gattc_if(), client->get_conn_id(), this->tx_credits_handle_, sizeof(credit),
                                &credit, ESP_GATT_WRITE_TYPE_RSP, ESP_GATT_AUTH_REQ_NONE);
