@@ -70,6 +70,9 @@ static constexpr uint32_t REQUEST_STALE_TIMEOUT_MS = 15000;
 static constexpr uint32_t REQUEST_IN_FLIGHT_TIMEOUT_MS = 5000;
 // Return exactly as many RX credits as the pump has used, in blocks of this size
 static constexpr uint8_t RX_CREDIT_REFILL = 12;
+// Expired requests in a row, without any data, before the pump gets extra RX credits
+static constexpr uint8_t SILENT_REQUESTS_BEFORE_REFILL = 3;
+static constexpr uint32_t RX_CREDIT_RETRY_DELAY_MS = 1000;
 static constexpr size_t MAX_OUTGOING_QUEUE_SIZE = 48;
 
 // Auth entity callbacks
@@ -335,7 +338,7 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
       }
       if (param->notify.handle == this->rx_data_handle_) {
         this->handle_notify_chunk_(param->notify.value, param->notify.value_len);
-        this->last_rx_chunk_at_ms_ = millis();
+        this->expired_without_data_ = 0;
         // Granting more than was used lets the pump's credit balance grow without limit.
         if (++this->rx_chunks_since_grant_ >= RX_CREDIT_REFILL) {
           this->rx_chunks_since_grant_ = 0;
@@ -353,7 +356,10 @@ void WiloBtComponent::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_i
       if (param->write.handle == this->tx_credits_handle_) {
         this->rx_credit_in_flight_ = false;
         if (param->write.status != ESP_GATT_OK) {
-          ESP_LOGW(TAG, "[%s] RX credit write failed (status=0x%02X).", client->address_str(), param->write.status);
+          ESP_LOGW(TAG, "[%s] RX credit write failed (status=0x%02X). Retrying.", client->address_str(),
+                   param->write.status);
+          this->rx_credit_retry_timer_.arm(millis(), RX_CREDIT_RETRY_DELAY_MS);
+          this->queue_rx_credit_grant_(1);
         } else if (this->protocol_state_ == ProtocolState::FLOW_INIT) {
           this->initial_credit_writes_completed_++;
           if (this->got_initial_tx_credits_ &&
@@ -671,6 +677,8 @@ void WiloBtComponent::reset_session_state_() {
   this->pending_rx_credit_writes_ = 0;
   this->rx_credit_in_flight_ = false;
   this->rx_chunks_since_grant_ = 0;
+  this->expired_without_data_ = 0;
+  this->rx_credit_retry_timer_.clear();
   this->got_initial_tx_credits_ = false;
   this->encryption_ready_ = false;
   this->services_discovered_ = false;
@@ -976,6 +984,9 @@ void WiloBtComponent::process_rx_credit_queue_() {
   if (this->pending_rx_credit_writes_ == 0 || this->rx_credit_in_flight_) {
     return;
   }
+  if (this->rx_credit_retry_timer_.waiting(millis())) {
+    return;
+  }
   if (this->protocol_state_ == ProtocolState::DISCONNECTED || this->tx_credits_handle_ == 0) {
     return;
   }
@@ -997,10 +1008,10 @@ void WiloBtComponent::expire_stale_requests_() {
       }
       it = this->pending_requests_.erase(it);
       // A completely silent pump may have run out of credits.
-      if (now - this->last_rx_chunk_at_ms_ >= REQUEST_STALE_TIMEOUT_MS) {
-        ESP_LOGW(TAG, "No data from pump for %u s, granting new RX credits.",
-                 static_cast<unsigned>((now - this->last_rx_chunk_at_ms_) / 1000));
-        this->last_rx_chunk_at_ms_ = now;
+      if (++this->expired_without_data_ >= SILENT_REQUESTS_BEFORE_REFILL) {
+        ESP_LOGW(TAG, "No data from pump after %u expired requests, granting new RX credits.",
+                 this->expired_without_data_);
+        this->expired_without_data_ = 0;
         this->queue_rx_credit_grant_(1);
       }
     } else {

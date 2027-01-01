@@ -393,7 +393,7 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
   uint16_t pending_rx_credit_writes_{0};
   bool rx_credit_in_flight_{false};
   uint8_t rx_chunks_since_grant_{0};
-  uint32_t last_rx_chunk_at_ms_{0};
+  uint8_t expired_without_data_{0};
   bool got_initial_tx_credits_{false};
   bool encryption_ready_{false};
   bool services_discovered_{false};
@@ -405,6 +405,7 @@ class WiloBtComponent : public Component, public ble_client::BLEClientNode {
   // Timers
   wilo_protocol::Timer state_timer_;
   wilo_protocol::Timer tx_timer_;
+  wilo_protocol::Timer rx_credit_retry_timer_;
   wilo_protocol::Timer live_timer_;
   wilo_protocol::Timer config_timer_;
   wilo_protocol::Timer expiry_timer_;
